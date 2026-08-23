@@ -138,6 +138,35 @@ def test_patch_board_sets_project_directory(client, tmp_path):
     )
 
 
+def test_board_api_owns_and_validates_task_prefix(client):
+    created = client.post(
+        "/api/plugins/kanban/boards",
+        json={"slug": "ops", "name": "Operations", "task_prefix": "OP"},
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["board"]["task_prefix"] == "OP"
+
+    locked = client.patch(
+        "/api/plugins/kanban/boards/ops",
+        json={"task_prefix": "ZZ"},
+    )
+    assert locked.status_code == 400
+    assert "task_prefix is immutable once set" in locked.json()["detail"]
+
+    task = client.post(
+        "/api/plugins/kanban/tasks?board=ops",
+        json={"title": "locks the prefix"},
+    )
+    assert task.status_code == 200, task.text
+
+    rejected = client.patch(
+        "/api/plugins/kanban/boards/ops",
+        json={"task_prefix": "lower"},
+    )
+    assert rejected.status_code == 400
+    assert "task_prefix" in rejected.json()["detail"]
+
+
 def test_scheduled_tasks_have_their_own_column_not_todo(client):
     """Scheduled/time-delay tasks must not be silently bucketed into todo."""
 
@@ -218,6 +247,119 @@ def test_task_detail_includes_links_and_events(client):
 
     # Events exist from creation.
     assert len(data["events"]) >= 1
+
+
+def test_api_serializes_display_and_machine_ids_and_resolves_alias(client):
+    kb.write_board_metadata("default", task_prefix="BF")
+    created = client.post(
+        "/api/plugins/kanban/tasks", json={"title": "human identity"}
+    ).json()["task"]
+
+    assert created["task_sequence"] == 1
+    assert created["display_id"] == "BF-0001"
+    assert created["machine_id"] == created["id"]
+
+    machine_id = created["machine_id"]
+    response = client.post(
+        "/api/plugins/kanban/tasks/BF-0001/comments",
+        json={"author": "operator", "body": "alias must keep related rows"},
+    )
+    assert response.status_code == 200, response.text
+
+    patched = client.patch(
+        "/api/plugins/kanban/tasks/BF-0001",
+        json={"body": "updated through display alias"},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["task"]["body"] == "updated through display alias"
+
+    detail_response = client.get("/api/plugins/kanban/tasks/BF-0001")
+    assert detail_response.status_code == 200, detail_response.text
+    detail = detail_response.json()
+    assert detail["task"]["id"] == machine_id
+    assert detail["task"]["machine_id"] == machine_id
+    assert detail["task"]["display_id"] == "BF-0001"
+    assert [comment["body"] for comment in detail["comments"]] == [
+        "alias must keep related rows"
+    ]
+
+    child = client.post(
+        "/api/plugins/kanban/tasks", json={"title": "linked child"}
+    ).json()["task"]
+    linked = client.post(
+        "/api/plugins/kanban/links",
+        json={"parent_id": "BF-0001", "child_id": "BF-0002"},
+    )
+    assert linked.status_code == 200, linked.text
+
+    child_detail = client.get("/api/plugins/kanban/tasks/BF-0002").json()
+    assert child_detail["links"]["parents"] == [machine_id]
+    assert child_detail["link_display_ids"][machine_id] == "BF-0001"
+    assert child_detail["task"]["id"] == child["machine_id"]
+    linked_event = next(
+        event for event in child_detail["events"] if event["kind"] == "linked"
+    )
+    assert linked_event["display_payload"] == {
+        "parent": "BF-0001",
+        "child": "BF-0002",
+    }
+
+
+def test_websocket_events_carry_display_id_for_user_notifications(client):
+    from hermes_cli import web_server
+
+    kb.write_board_metadata("default", task_prefix="BF")
+    created = client.post(
+        "/api/plugins/kanban/tasks", json={"title": "notification identity"}
+    ).json()["task"]
+
+    with client.websocket_connect(
+        f"/api/plugins/kanban/events?since=0&token={web_server._SESSION_TOKEN}"
+    ) as ws:
+        frame = ws.receive_json()
+
+    event = next(
+        item for item in frame["events"] if item["task_id"] == created["machine_id"]
+    )
+    assert event["display_id"] == "BF-0001"
+
+
+def test_task_create_accepts_display_aliases_for_parent_links(client):
+    kb.write_board_metadata("default", task_prefix="BF")
+    parent = client.post(
+        "/api/plugins/kanban/tasks", json={"title": "parent"}
+    ).json()["task"]
+
+    response = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "child", "parents": ["BF-0001"]},
+    )
+
+    assert response.status_code == 200, response.text
+    child = response.json()["task"]
+    assert child["display_id"] == "BF-0002"
+    assert child["status"] == "todo"
+    detail = client.get("/api/plugins/kanban/tasks/BF-0002").json()
+    assert detail["links"]["parents"] == [parent["machine_id"]]
+
+
+def test_board_totals_distinguish_solved_active_and_historical(client):
+    with kb.connect_closing() as conn:
+        task_ids = [kb.create_task(conn, title=f"task {index}") for index in range(5)]
+        statuses = ["done", "archived", "running", "blocked", "todo"]
+        with kb.write_txn(conn):
+            for task_id, status in zip(task_ids, statuses, strict=True):
+                conn.execute(
+                    "UPDATE tasks SET status = ? WHERE id = ?", (status, task_id)
+                )
+
+    response = client.get("/api/plugins/kanban/boards")
+    assert response.status_code == 200, response.text
+    default = next(board for board in response.json()["boards"] if board["slug"] == "default")
+
+    assert default["solved"] == 2
+    assert default["active"] == 3
+    assert default["total"] == 5
 
 
 # ---------------------------------------------------------------------------

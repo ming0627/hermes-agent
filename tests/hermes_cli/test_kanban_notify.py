@@ -262,7 +262,10 @@ async def test_notifier_notify_plus_wake_sends_and_wakes(kanban_home):
     assert any("active block" in m for m in sent_msgs)
     # Only the notify+wake sub woke the agent, exactly once.
     wake_mock.assert_awaited_once()
-    assert active_tid in wake_mock.await_args.kwargs["text"]
+    wake_call = wake_mock.await_args
+    assert wake_call is not None
+    assert "DEFAUL-0002" in wake_call.kwargs["text"]
+    assert active_tid not in wake_call.kwargs["text"]
 
 
 @pytest.mark.asyncio
@@ -474,7 +477,10 @@ async def test_notifier_wake_only_skips_send_and_advances_cursor(kanban_home):
     # ...and wakes the agent exactly once across several ticks (proves the
     # cursor advanced; otherwise it would re-wake on every poll).
     wake_mock.assert_awaited_once()
-    assert tid in wake_mock.await_args.kwargs["text"]
+    wake_call = wake_mock.await_args
+    assert wake_call is not None
+    assert "DEFAUL-0001" in wake_call.kwargs["text"]
+    assert tid not in wake_call.kwargs["text"]
 
     # The subscription survives (blocked is non-terminal) but its cursor moved
     # past the blocked event.

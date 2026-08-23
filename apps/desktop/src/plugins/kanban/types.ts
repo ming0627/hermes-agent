@@ -5,6 +5,11 @@
 /** One card. `status` is the column id (see COLUMN_META). */
 export interface KanbanTask {
   id: string
+  /** Canonical human ticket number. The random id remains the API key only. */
+  display_id?: string
+  machine_id?: string
+  task_sequence?: number
+  task_prefix?: string
   title: string
   body?: null | string
   status: string
@@ -82,6 +87,7 @@ export interface KanbanEvent {
   id: number
   kind: string
   payload: unknown
+  display_payload?: unknown
   created_at: number
 }
 
@@ -119,6 +125,7 @@ export interface KanbanTaskDetail {
   events: KanbanEvent[]
   attachments: KanbanAttachment[]
   links: { parents: string[]; children: string[] }
+  link_display_ids?: Record<string, string>
   runs: KanbanRun[]
 }
 
@@ -128,6 +135,8 @@ export interface BoardMeta {
   name?: null | string
   description?: null | string
   is_current?: boolean
+  solved?: number
+  active?: number
   total?: number
   /** Board-level project directory new tasks inherit (empty = none). */
   default_workdir?: null | string

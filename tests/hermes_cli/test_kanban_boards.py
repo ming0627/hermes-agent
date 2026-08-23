@@ -317,6 +317,48 @@ class TestCLI:
         assert slugs == ["default"]
         assert data[0]["is_current"] is True
 
+    def test_board_prefix_can_be_set_at_create_and_changed_explicitly(self, tmp_path):
+        env = {"HERMES_HOME": str(tmp_path)}
+
+        created = _cli(
+            ["boards", "create", "alpha", "--task-prefix", "OPS"],
+            env_extra=env,
+        )
+        assert created.returncode == 0, created.stderr
+        first = _cli(
+            ["--board", "alpha", "create", "first task"],
+            env_extra=env,
+        )
+        assert first.returncode == 0, first.stderr
+        assert "Created OPS-0001" in first.stdout
+
+        locked = _cli(
+            ["boards", "set-task-prefix", "alpha", "ZZ"],
+            env_extra=env,
+        )
+        assert locked.returncode == 2
+        assert "task_prefix is immutable once set" in locked.stderr
+        second = _cli(
+            ["--board", "alpha", "create", "second task"],
+            env_extra=env,
+        )
+        assert second.returncode == 0, second.stderr
+        assert "Created OPS-0002" in second.stdout
+
+        meta = json.loads(
+            (tmp_path / "kanban" / "boards" / "alpha" / "board.json").read_text()
+        )
+        assert meta["task_prefix"] == "OPS"
+
+    def test_board_prefix_cli_rejects_noncanonical_values(self, tmp_path):
+        env = {"HERMES_HOME": str(tmp_path)}
+        result = _cli(
+            ["boards", "create", "alpha", "--task-prefix", "lower"],
+            env_extra=env,
+        )
+        assert result.returncode == 2
+        assert "task_prefix" in result.stderr
+
 
     def test_per_board_task_isolation_via_cli(self, tmp_path):
         env = {"HERMES_HOME": str(tmp_path)}

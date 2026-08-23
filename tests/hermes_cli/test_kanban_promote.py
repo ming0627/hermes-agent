@@ -98,8 +98,9 @@ def test_cli_promote_bulk_ids_promotes_all(kanban_home, capsys):
     rc = kb_cli._cmd_promote(_promote_ns(children[0], ids=children[1:]))
     assert rc == 0
     out = capsys.readouterr().out
-    for c in children:
-        assert c in out
+    for sequence, c in enumerate(children, start=2):
+        assert f"DEFAUL-{sequence:04d}" in out
+        assert c not in out
     with kb.connect() as conn:
         for c in children:
             assert kb.get_task(conn, c).status == "ready"

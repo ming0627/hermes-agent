@@ -79,6 +79,7 @@ import {
 } from './api'
 import { BoardSwitcher } from './board-switcher'
 import { TaskDrawer } from './drawer'
+import { taskDisplayId, TaskIdentity } from './identity'
 import { EMPTY_OVERRIDE, ModelOverrideField, overrideCreateFields, type TaskModelOverride } from './model-override'
 import { OrchestrationPanel } from './orchestration'
 import { columnMeta, type KanbanBoard, type KanbanTask, type TaskEstimate } from './types'
@@ -95,7 +96,6 @@ import {
   isLockedTarget,
   lockedReason,
   RunClock,
-  shortId,
   useDefaultAssignee,
   useKanban,
   useOrchestration
@@ -231,7 +231,6 @@ function CardFooter({ arc, task }: { arc: ArcState | null; task: KanbanTask }) {
         {created && !task.assignee && !unassignedReady ? (
           <span className="text-(--ui-text-quaternary)">{created}</span>
         ) : null}
-        <span className="min-w-0 truncate font-mono text-(--ui-text-quaternary)">{shortId(task.id)}</span>
       </div>
     </div>
   )
@@ -294,8 +293,9 @@ function Card({
           {(arc === 'running' || arc === 'stale') && !dragging && !selected && (
             <span aria-hidden className={cn('kanban-arc', arc === 'stale' && 'kanban-arc--stale')} />
           )}
+          <TaskIdentity surface="card" task={task} />
           <span className="line-clamp-2 text-[0.8125rem] font-medium leading-snug text-foreground">
-            {task.title || task.id}
+            {task.title || taskDisplayId(task)}
           </span>
           {summary && (
             <span className="line-clamp-2 text-[0.6875rem] leading-snug text-(--ui-text-tertiary)">{summary}</span>
@@ -540,7 +540,7 @@ function NewTaskDialog({
   target
 }: {
   onClose: () => void
-  parents: Array<{ id: string; title: string }>
+  parents: Array<{ displayId: string; id: string; title: string }>
   target: null | string
 }) {
   const k = useKanban()
@@ -770,7 +770,7 @@ function NewTaskDialog({
                   <SelectItem value={NO_PARENT}>{k.noParent}</SelectItem>
                   {parents.map(option => (
                     <SelectItem key={option.id} value={option.id}>
-                      {option.title || option.id}
+                      {option.displayId} — {option.title || 'Untitled'}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -1163,11 +1163,15 @@ export function KanbanBoardPage() {
   const columnNames = board?.columns.map(col => col.name) ?? []
 
   const parentOptions = useMemo(
-    () => board?.columns.flatMap(col => col.tasks).map(task => ({ id: task.id, title: task.title })) ?? [],
+    () =>
+      board?.columns
+        .flatMap(col => col.tasks)
+        .map(task => ({ displayId: taskDisplayId(task), id: task.id, title: task.title })) ?? [],
     [board]
   )
 
-  // Client-side filters, mirroring the dashboard (search over title/body/id).
+  // Client-side filters accept both the canonical display id and legacy
+  // machine id, while only the display id is rendered.
   const filtered = useMemo(() => {
     if (!board) {
       return null
@@ -1176,7 +1180,7 @@ export function KanbanBoardPage() {
     const q = search.trim().toLowerCase()
 
     const keep = (task: KanbanTask) =>
-      (!q || `${task.title} ${task.body ?? ''} ${task.id}`.toLowerCase().includes(q)) &&
+      (!q || `${task.title} ${task.body ?? ''} ${taskDisplayId(task)} ${task.id}`.toLowerCase().includes(q)) &&
       (!tenant || task.tenant === tenant) &&
       (!assignee || task.assignee === assignee)
 

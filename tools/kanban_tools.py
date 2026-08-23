@@ -488,6 +488,9 @@ def _task_summary_dict(kb, conn, task) -> dict[str, Any]:
     children = kb.child_ids(conn, task.id)
     return {
         "id": task.id,
+        "machine_id": task.machine_id,
+        "task_sequence": task.task_sequence,
+        "display_id": task.display_id,
         "title": task.title,
         "assignee": task.assignee,
         "status": task.status,
@@ -537,7 +540,10 @@ def _handle_show(args: dict, **kw) -> str:
 
             def _task_dict(t):
                 return {
-                    "id": t.id, "title": t.title, "body": t.body,
+                    "id": t.id, "machine_id": t.machine_id,
+                    "task_sequence": t.task_sequence,
+                    "display_id": t.display_id,
+                    "title": t.title, "body": t.body,
                     "assignee": t.assignee, "status": t.status,
                     "tenant": t.tenant, "priority": t.priority,
                     "workspace_kind": t.workspace_kind,

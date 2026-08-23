@@ -65,9 +65,75 @@ def test_kanban_show_text_renders_graph_with_open_connection(kanban_home):
 
     output = kc.run_slash(f"show {child_id}")
 
-    assert f"Task {child_id}: child task" in output
-    assert f"parents:   {parent_id}" in output
+    assert "Task DEFAUL-0002: child task" in output
+    assert "parents:   DEFAUL-0001" in output
+    assert child_id not in output
+    assert parent_id not in output
     assert "Cannot operate on a closed database" not in output
+
+
+def test_cli_surfaces_display_and_machine_ids_and_show_accepts_alias(kanban_home):
+    kb.write_board_metadata("default", task_prefix="BF")
+    with kb.connect_closing() as conn:
+        machine_id = kb.create_task(conn, title="operator-facing identity")
+        kb.add_comment(conn, machine_id, "operator", "kept on machine id")
+
+    listed_json = json.loads(kc.run_slash("list --json"))
+    row = next(item for item in listed_json if item["id"] == machine_id)
+    assert row["machine_id"] == machine_id
+    assert row["task_sequence"] == 1
+    assert row["display_id"] == "BF-0001"
+
+    listed_text = kc.run_slash("list")
+    assert "BF-0001" in listed_text
+    assert machine_id not in listed_text
+
+    shown_json = json.loads(kc.run_slash("show BF-0001 --json"))
+    assert shown_json["task"]["id"] == machine_id
+    assert shown_json["task"]["machine_id"] == machine_id
+    assert shown_json["task"]["display_id"] == "BF-0001"
+    assert [comment["body"] for comment in shown_json["comments"]] == [
+        "kept on machine id"
+    ]
+
+    shown_text = kc.run_slash("show BF-0001")
+    assert "Task BF-0001: operator-facing identity" in shown_text
+    assert machine_id not in shown_text
+
+
+def test_cli_create_text_uses_only_the_display_id(kanban_home):
+    kb.write_board_metadata("default", task_prefix="BF")
+
+    output = kc.run_slash("create 'new operator task'")
+
+    with kb.connect_closing() as conn:
+        task = kb.list_tasks(conn)[0]
+    assert "Created BF-0001" in output
+    assert task.machine_id not in output
+
+
+def test_cli_mutations_accept_aliases_and_canonicalize_legacy_readback(kanban_home):
+    kb.write_board_metadata("default", task_prefix="BF")
+    with kb.connect_closing() as conn:
+        parent_id = kb.create_task(conn, title="parent")
+        child_id = kb.create_task(conn, title="child")
+
+    comment_output = kc.run_slash(f"comment {parent_id} operator note")
+    assert "Comment added to BF-0001" in comment_output
+    assert parent_id not in comment_output
+
+    assign_output = kc.run_slash("assign BF-0001 company-infra")
+    assert "Assigned BF-0001" in assign_output
+    assert parent_id not in assign_output
+
+    link_output = kc.run_slash("link BF-0001 BF-0002")
+    assert "Linked BF-0001 -> BF-0002" in link_output
+
+    shown = kc.run_slash(f"show {child_id}")
+    assert "Task BF-0002: child" in shown
+    assert "parents:   BF-0001" in shown
+    assert parent_id not in shown
+    assert child_id not in shown
 
 
 def test_board_override_is_isolated_per_concurrent_call(kanban_home, monkeypatch):
@@ -130,15 +196,17 @@ def test_board_override_is_isolated_per_concurrent_call(kanban_home, monkeypatch
 # ---------------------------------------------------------------------------
 
 def test_run_slash_reclaim_running_task(kanban_home):
-    import re
     import time
     import secrets
     from hermes_cli import kanban_db as kb
 
     out1 = kc.run_slash("create 'stuck worker task' --assignee broken-model")
-    m = re.search(r"(t_[a-f0-9]+)", out1)
-    assert m
-    tid = m.group(1)
+    assert "Created DEFAUL-0001" in out1
+    conn = kb.connect()
+    try:
+        tid = kb.list_tasks(conn)[0].machine_id
+    finally:
+        conn.close()
 
     # Simulate a running claim outside TTL.
     conn = kb.connect()
@@ -161,7 +229,8 @@ def test_run_slash_reclaim_running_task(kanban_home):
         conn.close()
 
     out = kc.run_slash(f"reclaim {tid} --reason 'test'")
-    assert "Reclaimed" in out, out
+    assert "Reclaimed DEFAUL-0001" in out, out
+    assert tid not in out
     # Status back to ready.
     out2 = kc.run_slash(f"show {tid}")
     assert "ready" in out2.lower()

@@ -86,6 +86,19 @@
     return body || raw;
   }
 
+  function taskDisplayId(task) {
+    return (task && task.display_id) || (task && task.id) || "";
+  }
+
+  function taskMachineId(task) {
+    return (task && task.machine_id) || (task && task.id) || "";
+  }
+
+  function machineIdTitle(task) {
+    const machineId = taskMachineId(task);
+    return machineId ? `Machine ID: ${machineId}` : "";
+  }
+
   // Board column display order; any backend status not listed here renders after these.
   const COLUMN_ORDER = ["triage", "todo", "ready", "running", "blocked", "review", "done"];
   // English fallback dictionaries — used when the i18n catalog is missing
@@ -800,7 +813,7 @@
         if (tenantFilter && t.tenant !== tenantFilter) return false;
         if (assigneeFilter && t.assignee !== assigneeFilter) return false;
         if (q) {
-          const hay = `${t.id} ${t.title || ""} ${t.body || ""} ${t.result || ""} ${t.latest_summary || ""} ${t.assignee || ""} ${t.tenant || ""}`.toLowerCase();
+          const hay = `${taskDisplayId(t)} ${taskMachineId(t)} ${t.title || ""} ${t.body || ""} ${t.result || ""} ${t.latest_summary || ""} ${t.assignee || ""} ${t.tenant || ""}`.toLowerCase();
           if (hay.indexOf(q) === -1) return false;
         }
         return true;
@@ -1444,7 +1457,10 @@
               },
                 h("span", { className: "hermes-kanban-attention-row-sev" },
                   sev === "critical" ? "!!!" : sev === "error" ? "!!" : "⚠"),
-                h("span", { className: "hermes-kanban-attention-row-id" }, task.id),
+                h("span", {
+                  className: "hermes-kanban-attention-row-id",
+                  title: machineIdTitle(task),
+                }, taskDisplayId(task)),
                 h("span", { className: "hermes-kanban-attention-row-title" },
                   task.title || tx(t, "untitled", "(untitled)")),
                 h("span", { className: "hermes-kanban-attention-row-meta" },
@@ -1586,7 +1602,7 @@
           body: JSON.stringify({ status: "ready" }),
         }).then(function () {
           setMsg({ ok: true, text: tx(t, "unblockedMessage",
-            "Unblocked {id}. Task is ready for the next tick.", { id: task.id }) });
+            "Unblocked {id}. Task is ready for the next tick.", { id: taskDisplayId(task) }) });
           if (onRefresh) onRefresh();
         }).catch(function (err) {
           setMsg({ ok: false, text: tx(t, "unblockFailed", "Unblock failed: ") + (err.message || err) });
@@ -1602,7 +1618,7 @@
           body: JSON.stringify({ reason: `recovery action for ${diag.kind}` }),
         }).then(function () {
           setMsg({ ok: true, text: tx(t, "reclaimedMessage",
-            "Reclaimed {id}. Task is back to ready.", { id: task.id }) });
+            "Reclaimed {id}. Task is back to ready.", { id: taskDisplayId(task) }) });
           if (onRefresh) onRefresh();
         }).catch(function (err) {
           setMsg({ ok: false, text: tx(t, "reclaimFailed", "Reclaim failed: ") + (err.message || err) });
@@ -1629,7 +1645,7 @@
           setMsg({
             ok: true,
             text: tx(t, "reassignedMessage", "Reassigned {id} to {profile}.",
-              { id: task.id, profile: reassignProfile }),
+              { id: taskDisplayId(task), profile: reassignProfile }),
           });
           if (onRefresh) onRefresh();
         }).catch(function (err) {
@@ -2071,6 +2087,8 @@
     const current = list.find(function (b) { return b.slug === props.board; });
     const currentName = current && current.name ? current.name : props.board;
     const currentTotal = current ? current.total : 0;
+    const currentSolved = current ? current.solved || 0 : 0;
+    const currentActive = current ? current.active || 0 : 0;
     const hasMultipleBoards = list.length > 1;
 
     // Hide entirely when only the default board exists AND it's empty —
@@ -2114,14 +2132,16 @@
               title: "Boards are independent work streams. Each board has its own tasks, tenants, and assignees.",
             }, selectChangeHandler(function (v) { if (v) props.onSwitch(v); })),
               list.map(function (b) {
-                const label = b.total > 0
-                  ? `${b.name || b.slug} · ${b.total}`
-                  : (b.name || b.slug);
+                const label = `${b.name || b.slug} · ${b.solved || 0} solved · ` +
+                  `${b.active || 0} active · ${b.total || 0} total`;
                 return h(SelectOption, { key: b.slug, value: b.slug }, label);
               }),
             ),
-            h("span", { className: "text-xs text-muted-foreground" },
-              `${currentTotal || 0} task${currentTotal === 1 ? "" : "s"}`),
+            h("div", { className: "hermes-kanban-board-counts", "aria-label": "Board totals" },
+              h("span", null, `Solved ${currentSolved}`),
+              h("span", null, `Active ${currentActive}`),
+              h("span", null, `Total ${currentTotal || 0}`),
+            ),
           ),
         ),
         h("div", { className: "flex-1" }),
@@ -2995,6 +3015,7 @@
   function TaskCard(props) {
     const { t: i18n } = useI18n();
     const t = props.task;
+    const displayId = taskDisplayId(t);
     const cardRef = useRef(null);
 
     useEffect(function () {
@@ -3060,7 +3081,7 @@
       draggable: true,
       tabIndex: 0,
       role: "button",
-      "aria-label": `${t.title || "untitled"} — ${t.id} — ${t.status}`,
+      "aria-label": `${t.title || "untitled"} — ${displayId} — ${t.status}`,
       onDragStart: handleDragStart,
       onClick: handleClick,
       onKeyDown: handleKeyDown,
@@ -3078,11 +3099,13 @@
                 checked: props.selected,
                 onCheckedChange: handleCheckedChange,
                 onClick: function (e) { e.stopPropagation(); },
-                "aria-label": `Select task ${t.id}`,
+                "aria-label": `Select task ${displayId}`,
               }),
             ),
-            h("span", { className: "hermes-kanban-card-id",
-                        title: `Task id: ${t.id}. Use this id with kanban_show, /kanban show, or hermes kanban show.` }, t.id),
+            h("span", {
+              className: "hermes-kanban-card-id",
+              title: machineIdTitle(t),
+            }, displayId),
             t.warnings && t.warnings.count > 0
               ? h("span", {
                   className: cn(
@@ -3346,7 +3369,7 @@
               h(SelectOption, { value: "" }, tx(t, "noParent", "— no parent —")),
               (props.allTasks || []).map(function (task) {
                 return h(SelectOption, { key: task.id, value: task.id },
-                  `${task.id} — ${(task.title || "").slice(0, 50)}`);
+                  `${taskDisplayId(task)} — ${(task.title || "").slice(0, 50)}`);
               }),
             ),
           ),
@@ -3678,7 +3701,10 @@
         onClick: function (e) { e.stopPropagation(); },
       },
         h("div", { className: "hermes-kanban-drawer-head" },
-          h("span", { className: "text-xs text-muted-foreground" }, props.taskId),
+          h("span", {
+            className: "hermes-kanban-drawer-display-id",
+            title: data && data.task ? machineIdTitle(data.task) : undefined,
+          }, data && data.task ? taskDisplayId(data.task) : tx(t, "loadingTicket", "Loading ticket…")),
           h("button", {
             type: "button",
             onClick: props.onClose,
@@ -3873,6 +3899,7 @@
     const events = props.data.events || [];
     const attachments = props.data.attachments || [];
     const links = props.data.links || { parents: [], children: [] };
+    const linkDisplayIds = props.data.link_display_ids || {};
     const childResults = props.data.child_results || [];
 
     return h("div", { className: "hermes-kanban-drawer-body" },
@@ -3939,7 +3966,7 @@
       }),
       h(DependencyEditor, {
         task: t,
-        links, allTasks: props.allTasks,
+        links, linkDisplayIds, allTasks: props.allTasks,
         onAddParent: props.onAddParent,
         onRemoveParent: props.onRemoveParent,
         onAddChild: props.onAddChild,
@@ -3986,7 +4013,7 @@
           return h("div", { key: child.id, className: "hermes-kanban-comment" },
             h("div", { className: "hermes-kanban-comment-head" },
               h("span", { className: "hermes-kanban-comment-author" },
-                `${child.id} · ${child.title || tx(i18n, "untitled", "(untitled)")}`),
+                `${child.display_id || child.id} · ${child.title || tx(i18n, "untitled", "(untitled)")}`),
               h(Badge, { variant: "outline" }, child.status),
               h("button", {
                 type: "button",
@@ -4068,7 +4095,7 @@
               : null,
             e.payload && !isDiag
               ? h("code", { className: "hermes-kanban-event-payload" },
-                  JSON.stringify(e.payload))
+                  JSON.stringify(e.display_payload || e.payload))
               : null,
           );
         }),
@@ -4525,6 +4552,11 @@
     };
     const parentExclude = new Set([task.id, ...(links.parents || [])]);
     const childExclude  = new Set([task.id, ...(links.children || [])]);
+    const displayForId = function (id) {
+      if (props.linkDisplayIds && props.linkDisplayIds[id]) return props.linkDisplayIds[id];
+      const match = (allTasks || []).find(function (tk) { return tk.id === id; });
+      return match ? taskDisplayId(match) : id;
+    };
 
     return h("div", { className: "hermes-kanban-section" },
       h("div", { className: "hermes-kanban-section-head" }, tx(t, "dependencies", "Dependencies")),
@@ -4534,8 +4566,12 @@
           (links.parents || []).length === 0
             ? h("span", { className: "hermes-kanban-deps-empty" }, tx(t, "none", "none"))
             : (links.parents || []).map(function (id) {
-                return h("span", { key: id, className: "hermes-kanban-dep-chip" },
-                  id,
+                return h("span", {
+                  key: id,
+                  className: "hermes-kanban-dep-chip",
+                  title: `Machine ID: ${id}`,
+                },
+                  displayForId(id),
                   h("button", {
                     type: "button",
                     className: "hermes-kanban-dep-chip-x",
@@ -4554,7 +4590,7 @@
           h(SelectOption, { value: "" }, tx(t, "addParent", "— add parent —")),
           candidatesFor(parentExclude).map(function (tk) {
             return h(SelectOption, { key: tk.id, value: tk.id },
-              `${tk.id} — ${(tk.title || "").slice(0, 50)}`);
+              `${taskDisplayId(tk)} — ${(tk.title || "").slice(0, 50)}`);
           }),
         ),
         h(Button, {
@@ -4572,8 +4608,12 @@
           (links.children || []).length === 0
             ? h("span", { className: "hermes-kanban-deps-empty" }, tx(t, "none", "none"))
             : (links.children || []).map(function (id) {
-                return h("span", { key: id, className: "hermes-kanban-dep-chip" },
-                  id,
+                return h("span", {
+                  key: id,
+                  className: "hermes-kanban-dep-chip",
+                  title: `Machine ID: ${id}`,
+                },
+                  displayForId(id),
                   h("button", {
                     type: "button",
                     className: "hermes-kanban-dep-chip-x",
@@ -4592,7 +4632,7 @@
           h(SelectOption, { value: "" }, tx(t, "addChild", "— add child —")),
           candidatesFor(childExclude).map(function (tk) {
             return h(SelectOption, { key: tk.id, value: tk.id },
-              `${tk.id} — ${(tk.title || "").slice(0, 50)}`);
+              `${taskDisplayId(tk)} — ${(tk.title || "").slice(0, 50)}`);
           }),
         ),
         h(Button, {

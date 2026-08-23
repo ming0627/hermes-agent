@@ -135,6 +135,14 @@ def _conn(board: Optional[str] = None):
     return kanban_db.connect(board=board)
 
 
+def _require_task(conn: sqlite3.Connection, task_ref: str) -> kanban_db.Task:
+    """Resolve a display or machine id and return the canonical task row."""
+    task = kanban_db.get_task(conn, task_ref)
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"task {task_ref} not found")
+    return task
+
+
 # ---------------------------------------------------------------------------
 # Serialization helpers
 # ---------------------------------------------------------------------------
@@ -161,6 +169,10 @@ def _task_dict(
     latest_summary: Optional[str] = None,
 ) -> dict[str, Any]:
     d = asdict(task)
+    # ``id`` remains the durable random identity used by links/events/runs.
+    # The human alias is additive so old clients never have to rewrite keys.
+    d["machine_id"] = task.machine_id
+    d["display_id"] = task.display_id
     # Add derived age metrics so the UI can colour stale cards without
     # computing deltas client-side.
     try:
@@ -176,8 +188,26 @@ def _task_dict(
     return d
 
 
-def _event_dict(event: kanban_db.Event) -> dict[str, Any]:
-    return {
+def _display_task_refs(value: Any, display_by_machine: dict[str, str]) -> Any:
+    """Recursively canonicalize exact machine-id values for renderer text."""
+    if isinstance(value, str):
+        return display_by_machine.get(value, value)
+    if isinstance(value, list):
+        return [_display_task_refs(item, display_by_machine) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _display_task_refs(item, display_by_machine)
+            for key, item in value.items()
+        }
+    return value
+
+
+def _event_dict(
+    event: kanban_db.Event,
+    *,
+    display_by_machine: Optional[dict[str, str]] = None,
+) -> dict[str, Any]:
+    result = {
         "id": event.id,
         "task_id": event.task_id,
         "kind": event.kind,
@@ -185,6 +215,11 @@ def _event_dict(event: kanban_db.Event) -> dict[str, Any]:
         "created_at": event.created_at,
         "run_id": event.run_id,
     }
+    if display_by_machine is not None:
+        result["display_payload"] = _display_task_refs(
+            event.payload, display_by_machine
+        )
+    return result
 
 
 def _comment_dict(c: kanban_db.Comment) -> dict[str, Any]:
@@ -540,15 +575,26 @@ def get_task(
                 status_code=400,
                 detail="run_state_type must be 'status' or 'outcome'",
             )
-        task = kanban_db.get_task(conn, task_id)
-        if task is None:
-            raise HTTPException(status_code=404, detail=f"task {task_id} not found")
+        task = _require_task(conn, task_id)
+        # A display alias is only an ingress convenience. Every related table
+        # remains keyed by the durable random id, so canonicalise once before
+        # loading links, comments, events, runs, attachments, and summaries.
+        task_id = task.id
         # Drawer/detail view returns the FULL summary (no truncation) so
         # operators can read the complete worker handoff without making
         # a second round-trip. Cards on /board carry a 200-char preview.
         full_summary = kanban_db.latest_summary(conn, task_id)
         task_d = _task_dict(task, latest_summary=full_summary)
         links = _links_for(conn, task_id)
+        link_display_ids: dict[str, str] = {}
+        for linked_id in links["parents"] + links["children"]:
+            linked = kanban_db.get_task(conn, linked_id)
+            if linked is not None:
+                link_display_ids[linked.machine_id] = linked.display_id
+        display_by_machine = {
+            task.machine_id: task.display_id,
+            **link_display_ids,
+        }
         child_ids = links["children"]
         child_summaries = kanban_db.latest_summaries(conn, child_ids)
         child_results = []
@@ -558,6 +604,8 @@ def get_task(
                 continue
             child_results.append({
                 "id": child.id,
+                "machine_id": child.machine_id,
+                "display_id": child.display_id,
                 "title": child.title,
                 "status": child.status,
                 "latest_summary": child_summaries.get(child.id),
@@ -573,9 +621,13 @@ def get_task(
         return {
             "task": task_d,
             "comments": [_comment_dict(c) for c in kanban_db.list_comments(conn, task_id)],
-            "events": [_event_dict(e) for e in kanban_db.list_events(conn, task_id)],
+            "events": [
+                _event_dict(e, display_by_machine=display_by_machine)
+                for e in kanban_db.list_events(conn, task_id)
+            ],
             "attachments": [_attachment_dict(a) for a in kanban_db.list_attachments(conn, task_id)],
             "links": links,
+            "link_display_ids": link_display_ids,
             "child_results": child_results,
             "runs": [
                 _run_dict(r)
@@ -625,6 +677,10 @@ def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
+        parents = [
+            _require_task(conn, parent_ref).machine_id
+            for parent_ref in payload.parents
+        ]
         task_id = kanban_db.create_task(
             conn,
             title=payload.title,
@@ -635,7 +691,7 @@ def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
             workspace_path=payload.workspace_path,
             tenant=payload.tenant,
             priority=payload.priority,
-            parents=payload.parents,
+            parents=parents,
             triage=payload.triage,
             idempotency_key=payload.idempotency_key,
             max_runtime_seconds=payload.max_runtime_seconds,
@@ -700,8 +756,7 @@ def list_task_attachments(task_id: str, board: Optional[str] = Query(None)):
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
-        if kanban_db.get_task(conn, task_id) is None:
-            raise HTTPException(status_code=404, detail=f"task {task_id} not found")
+        task_id = _require_task(conn, task_id).machine_id
         return {
             "attachments": [
                 _attachment_dict(a) for a in kanban_db.list_attachments(conn, task_id)
@@ -727,8 +782,7 @@ async def upload_task_attachment(
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
-        if kanban_db.get_task(conn, task_id) is None:
-            raise HTTPException(status_code=404, detail=f"task {task_id} not found")
+        task_id = _require_task(conn, task_id).machine_id
 
         safe_name = _safe_attachment_name(file.filename or "")
 
@@ -871,9 +925,8 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
-        task = kanban_db.get_task(conn, task_id)
-        if task is None:
-            raise HTTPException(status_code=404, detail=f"task {task_id} not found")
+        task = _require_task(conn, task_id)
+        task_id = task.machine_id
 
         review_assignee_deferred = (
             payload.status == "review" and payload.assignee is not None
@@ -1064,10 +1117,16 @@ def delete_task(task_id: str, board: Optional[str] = Query(None)):
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
+        task = _require_task(conn, task_id)
+        task_id = task.machine_id
         ok = kanban_db.delete_task(conn, task_id)
         if not ok:
             raise HTTPException(status_code=404, detail=f"task {task_id} not found")
-        return {"deleted": True, "task_id": task_id}
+        return {
+            "deleted": True,
+            "task_id": task_id,
+            "display_id": task.display_id,
+        }
     finally:
         conn.close()
 
@@ -1243,8 +1302,7 @@ def add_comment(task_id: str, payload: CommentBody, board: Optional[str] = Query
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
-        if kanban_db.get_task(conn, task_id) is None:
-            raise HTTPException(status_code=404, detail=f"task {task_id} not found")
+        task_id = _require_task(conn, task_id).machine_id
         kanban_db.add_comment(
             conn, task_id, author=payload.author or "dashboard", body=payload.body,
         )
@@ -1267,7 +1325,9 @@ def add_link(payload: LinkBody, board: Optional[str] = Query(None)):
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
-        kanban_db.link_tasks(conn, payload.parent_id, payload.child_id)
+        parent_id = _require_task(conn, payload.parent_id).machine_id
+        child_id = _require_task(conn, payload.child_id).machine_id
+        kanban_db.link_tasks(conn, parent_id, child_id)
         return {"ok": True}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1284,6 +1344,8 @@ def delete_link(
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
+        parent_id = _require_task(conn, parent_id).machine_id
+        child_id = _require_task(conn, child_id).machine_id
         ok = kanban_db.unlink_tasks(conn, parent_id, child_id)
         return {"ok": bool(ok)}
     finally:
@@ -1335,6 +1397,8 @@ def bulk_update(payload: BulkTaskBody, board: Optional[str] = Query(None)):
                     entry.update(ok=False, error="not found")
                     results.append(entry)
                     continue
+                tid = task.machine_id
+                entry.update(id=tid, display_id=task.display_id)
                 if payload.archive:
                     if not kanban_db.archive_task(conn, tid):
                         entry.update(ok=False, error="archive refused")
@@ -1775,6 +1839,8 @@ def reclaim_task_endpoint(
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
+        task = _require_task(conn, task_id)
+        task_id = task.machine_id
         ok = kanban_db.reclaim_task(conn, task_id, reason=payload.reason)
         if not ok:
             raise HTTPException(
@@ -1784,7 +1850,11 @@ def reclaim_task_endpoint(
                     "(not running, or unknown id)"
                 ),
             )
-        return {"ok": True, "task_id": task_id}
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "display_id": task.display_id,
+        }
     finally:
         conn.close()
 
@@ -1817,6 +1887,11 @@ def specify_task_endpoint(
     ``async def`` without an explicit ``run_in_executor``.
     """
     board = _resolve_board(board)
+    conn = _conn(board=board)
+    try:
+        task_id = _require_task(conn, task_id).machine_id
+    finally:
+        conn.close()
     # Pin the board for the duration of this call so the specifier module
     # (which calls ``kb.connect()`` with no args) hits the right DB. Use a
     # context-local override rather than mutating the process-global
@@ -1863,6 +1938,8 @@ def reassign_task_endpoint(
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
+        task = _require_task(conn, task_id)
+        task_id = task.machine_id
         ok = kanban_db.reassign_task(
             conn, task_id,
             payload.profile or None,
@@ -1877,7 +1954,12 @@ def reassign_task_endpoint(
                     "running (pass reclaim_first=true to release the claim first)"
                 ),
             )
-        return {"ok": True, "task_id": task_id, "assignee": payload.profile or None}
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "display_id": task.display_id,
+            "assignee": payload.profile or None,
+        }
     finally:
         conn.close()
 
@@ -1923,11 +2005,9 @@ def estimate_task_endpoint(task_id: str, board: Optional[str] = Query(None)):
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
-        task = kanban_db.get_task(conn, task_id)
+        task = _require_task(conn, task_id)
     finally:
         conn.close()
-    if task is None:
-        raise HTTPException(status_code=404, detail=f"task {task_id} not found")
     return _run_estimate(task.title, task.body)
 
 
@@ -2120,6 +2200,7 @@ def get_home_channels(
         board = _resolve_board(board)
         conn = _conn(board=board)
         try:
+            task_id = _require_task(conn, task_id).machine_id
             subs = kanban_db.list_notify_subs(conn, task_id)
         finally:
             conn.close()
@@ -2156,9 +2237,8 @@ def subscribe_home(task_id: str, platform: str, board: Optional[str] = Query(Non
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
-        task = kanban_db.get_task(conn, task_id)
-        if task is None:
-            raise HTTPException(status_code=404, detail=f"task {task_id} not found")
+        task = _require_task(conn, task_id)
+        task_id = task.machine_id
         kanban_db.add_notify_sub(
             conn,
             task_id=task_id,
@@ -2167,7 +2247,12 @@ def subscribe_home(task_id: str, platform: str, board: Optional[str] = Query(Non
             thread_id=home["thread_id"] or None,
             notifier_profile=_active_profile_name(),
         )
-        return {"ok": True, "task_id": task_id, "home_channel": home}
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "display_id": task.display_id,
+            "home_channel": home,
+        }
     finally:
         conn.close()
 
@@ -2185,6 +2270,8 @@ def unsubscribe_home(task_id: str, platform: str, board: Optional[str] = Query(N
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
+        task = _require_task(conn, task_id)
+        task_id = task.machine_id
         kanban_db.remove_notify_sub(
             conn,
             task_id=task_id,
@@ -2192,7 +2279,12 @@ def unsubscribe_home(task_id: str, platform: str, board: Optional[str] = Query(N
             chat_id=home["chat_id"],
             thread_id=home["thread_id"] or None,
         )
-        return {"ok": True, "task_id": task_id, "home_channel": home}
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "display_id": task.display_id,
+            "home_channel": home,
+        }
     finally:
         conn.close()
 
@@ -2255,11 +2347,10 @@ def get_task_log(
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
-        task = kanban_db.get_task(conn, task_id)
+        task = _require_task(conn, task_id)
+        task_id = task.machine_id
     finally:
         conn.close()
-    if task is None:
-        raise HTTPException(status_code=404, detail=f"task {task_id} not found")
     content = kanban_db.read_worker_log(task_id, tail_bytes=tail, board=board)
     log_path = kanban_db.worker_log_path(task_id, board=board)
     size = log_path.stat().st_size if log_path.exists() else 0
@@ -2352,6 +2443,7 @@ class CreateBoardBody(BaseModel):
     description: Optional[str] = None
     icon: Optional[str] = None
     color: Optional[str] = None
+    task_prefix: Optional[str] = None
     default_workdir: Optional[str] = None
     # First-class Project (id or slug) to scope the board to. When set, the
     # board's default_workdir mirrors the project's primary repo and new tasks
@@ -2365,6 +2457,7 @@ class RenameBoardBody(BaseModel):
     description: Optional[str] = None
     icon: Optional[str] = None
     color: Optional[str] = None
+    task_prefix: Optional[str] = None
     # Board-level default project directory for new tasks. ``None`` =
     # leave unchanged; empty string = clear; a path = validate + set.
     default_workdir: Optional[str] = None
@@ -2468,12 +2561,7 @@ def list_boards(include_archived: bool = Query(False)):
     for b in boards:
         b["is_current"] = (b["slug"] == current)
         b["counts"] = _board_counts(b["slug"])
-        # Live cards only — archived tasks are hidden from every default
-        # board view, so advertising them in the switcher badge makes the
-        # two counts visibly disagree.
-        b["total"] = sum(
-            n for status, n in b["counts"].items() if status != "archived"
-        )
+        b.update(kanban_db.summarize_task_counts(b["counts"]))
         b["default_workspace_kind"] = _default_workspace_kind(b)
         pid = b.get("project_id") or None
         b["project_id"] = pid
@@ -2520,6 +2608,7 @@ def create_board_endpoint(payload: CreateBoardBody):
             description=payload.description,
             icon=payload.icon,
             color=payload.color,
+            task_prefix=payload.task_prefix,
             default_workdir=default_workdir,
             project_id=project_id,
         )
@@ -2561,15 +2650,19 @@ def rename_board(slug: str, payload: RenameBoardBody):
                 default_workdir = primary_path
         else:
             project_id = ""  # clear the scope
-    meta = kanban_db.write_board_metadata(
-        normed,
-        name=payload.name,
-        description=payload.description,
-        icon=payload.icon,
-        color=payload.color,
-        default_workdir=default_workdir,
-        project_id=project_id,
-    )
+    try:
+        meta = kanban_db.write_board_metadata(
+            normed,
+            name=payload.name,
+            description=payload.description,
+            icon=payload.icon,
+            color=payload.color,
+            task_prefix=payload.task_prefix,
+            default_workdir=default_workdir,
+            project_id=project_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     meta["default_workspace_kind"] = _default_workspace_kind(meta)
     _, meta["project_name"], _ = _resolve_project(meta.get("project_id"))
     return {"board": meta}
@@ -2742,6 +2835,11 @@ def decompose_task_endpoint(
     can take minutes on reasoning models.
     """
     board = _resolve_board(board)
+    conn = _conn(board=board)
+    try:
+        task_id = _require_task(conn, task_id).machine_id
+    finally:
+        conn.close()
     # Context-local board pin (see specify endpoint above): this sync
     # endpoint runs in FastAPI's threadpool, so mutating the process-global
     # HERMES_KANBAN_BOARD env var would let concurrent requests for
@@ -2921,10 +3019,13 @@ async def stream_events(ws: WebSocket):
             conn = kanban_db.connect(board=ws_board)
             try:
                 rows = conn.execute(
-                    "SELECT id, task_id, run_id, kind, payload, created_at "
-                    "FROM task_events WHERE id > ? ORDER BY id ASC LIMIT 200",
+                    "SELECT e.id, e.task_id, e.run_id, e.kind, e.payload, "
+                    "e.created_at, t.task_sequence "
+                    "FROM task_events e JOIN tasks t ON t.id = e.task_id "
+                    "WHERE e.id > ? ORDER BY e.id ASC LIMIT 200",
                     (cursor_val,),
                 ).fetchall()
+                task_prefix = kanban_db._task_prefix_for_connection(conn, board=ws_board)
                 out: list[dict] = []
                 new_cursor = cursor_val
                 for r in rows:
@@ -2935,6 +3036,9 @@ async def stream_events(ws: WebSocket):
                     out.append({
                         "id": r["id"],
                         "task_id": r["task_id"],
+                        "display_id": kanban_db.format_task_display_id(
+                            task_prefix, r["task_sequence"]
+                        ),
                         "run_id": r["run_id"],
                         "kind": r["kind"],
                         "payload": payload,

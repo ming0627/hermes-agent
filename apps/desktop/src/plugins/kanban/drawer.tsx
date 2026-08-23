@@ -45,6 +45,7 @@ import {
   taskKey,
   uploadAttachment
 } from './api'
+import { taskDisplayId, TaskIdentity } from './identity'
 import { ModelOverrideField, overridePatch } from './model-override'
 import {
   type Diagnostic,
@@ -67,7 +68,6 @@ import {
   lockedReason,
   ScrollFade,
   Section,
-  shortId,
   StatusMenu,
   useDefaultAssignee,
   useKanban
@@ -82,15 +82,16 @@ import {
  */
 function eventText(event: KanbanEvent, k: KanbanText): { detail?: string; label: string } {
   let p: Record<string, unknown> = {}
+  const presentationPayload = event.display_payload ?? event.payload
 
-  if (typeof event.payload === 'string' && event.payload) {
+  if (typeof presentationPayload === 'string' && presentationPayload) {
     try {
-      p = JSON.parse(event.payload) as Record<string, unknown>
+      p = JSON.parse(presentationPayload) as Record<string, unknown>
     } catch {
-      return { label: event.kind.replace(/_/g, ' '), detail: event.payload }
+      return { label: event.kind.replace(/_/g, ' '), detail: presentationPayload }
     }
-  } else if (event.payload && typeof event.payload === 'object') {
-    p = event.payload as Record<string, unknown>
+  } else if (presentationPayload && typeof presentationPayload === 'object') {
+    p = presentationPayload as Record<string, unknown>
   }
 
   const str = (key: string): null | string => {
@@ -680,13 +681,9 @@ export function TaskDrawer({
           {task ? (
             <StatusMenu columns={columns} onMove={move} status={task.status} />
           ) : (
-            <span className="font-mono text-sm text-(--ui-text-tertiary)">{shortId(id)}</span>
+            <span className="text-sm text-(--ui-text-tertiary)">Loading ticket…</span>
           )}
-          {task && (
-            <span className="font-mono text-[0.625rem] text-(--ui-text-quaternary)" data-selectable-text="true">
-              {shortId(task.id)}
-            </span>
-          )}
+          {task && <TaskIdentity surface="drawer" task={task} />}
           <div className="ml-auto flex items-center gap-0.5">
             {task && (
               <DropdownMenu>
@@ -702,8 +699,8 @@ export function TaskDrawer({
                 <DropdownMenuContent align="end">
                   <DropdownMenuItem
                     onSelect={() => {
-                      void navigator.clipboard.writeText(task.id)
-                      host.notify({ kind: 'info', message: k.copiedId(task.id) })
+                      void navigator.clipboard.writeText(taskDisplayId(task))
+                      host.notify({ kind: 'info', message: k.copiedId(taskDisplayId(task)) })
                     }}
                   >
                     <Codicon name="copy" size="0.85rem" />
@@ -711,7 +708,7 @@ export function TaskDrawer({
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     onSelect={() => {
-                      void navigator.clipboard.writeText(task.title || task.id)
+                      void navigator.clipboard.writeText(task.title || taskDisplayId(task))
                       host.notify({ kind: 'info', message: k.copiedTitle })
                     }}
                   >
@@ -742,7 +739,7 @@ export function TaskDrawer({
         </div>
         {task && (
           <h2 className="text-sm leading-snug font-semibold text-foreground" data-selectable-text="true">
-            {task.title || task.id}
+            {task.title || taskDisplayId(task)}
           </h2>
         )}
       </header>
@@ -827,9 +824,10 @@ export function TaskDrawer({
                           className="rounded bg-(--ui-bg-quaternary) px-1.5 py-0.5 font-mono text-[0.625rem] text-(--ui-text-secondary) transition-colors hover:bg-(--chrome-action-hover) hover:text-foreground"
                           key={linked}
                           onClick={() => onOpen(linked)}
+                          title={`Machine ID: ${linked}`}
                           type="button"
                         >
-                          {shortId(linked)}
+                          {detail.link_display_ids?.[linked] ?? 'Linked task'}
                         </button>
                       ))}
                     </div>

@@ -75,6 +75,8 @@ def test_show_defaults_to_env_task_id(worker_env):
     d = json.loads(out)
     assert "task" in d
     assert d["task"]["id"] == worker_env
+    assert d["task"]["machine_id"] == worker_env
+    assert d["task"]["display_id"] == "DEFAUL-0001"
     assert d["task"]["status"] == "running"
     assert "worker_context" in d
     assert "runs" in d
@@ -99,6 +101,8 @@ def test_list_filters_tasks(monkeypatch, worker_env):
     assert ids == [a, c]
     assert d["count"] == 2
     assert d["tasks"][0]["title"] == "alpha"
+    assert d["tasks"][0]["machine_id"] == a
+    assert d["tasks"][0]["display_id"] == "DEFAUL-0002"
     assert d["tasks"][0]["parent_count"] == 0
     assert b not in ids
 

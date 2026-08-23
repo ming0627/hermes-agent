@@ -33,6 +33,7 @@ import {
 import { useEffect, useState } from 'react'
 
 import { $boardSlug, BOARDS_KEY, createBoard, fetchBoards, fetchProjects, PROJECTS_KEY, updateBoard } from './api'
+import { BoardTotals } from './identity'
 import type { BoardMeta } from './types'
 import { errText, FIELD_LABEL, useKanban } from './ui'
 
@@ -202,11 +203,9 @@ export function BoardSwitcher() {
     <>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button className="h-7 max-w-56 gap-1.5 px-2" size="sm" variant="ghost">
+          <Button className="h-7 max-w-[min(34rem,70vw)] gap-1.5 px-2" size="sm" variant="ghost">
             <span className="min-w-0 flex-1 truncate text-[0.75rem] font-medium leading-none">{label}</span>
-            {typeof current?.total === 'number' && (
-              <span className="text-[0.6875rem] tabular-nums text-(--ui-text-quaternary)">{current.total}</span>
-            )}
+            {current && <BoardTotals board={current} />}
             <Codicon className="shrink-0 text-(--ui-text-tertiary)" name="chevron-down" size="0.8125rem" />
           </Button>
         </DropdownMenuTrigger>
@@ -217,9 +216,7 @@ export function BoardSwitcher() {
               onSelect={() => $boardSlug.set(meta.slug === boards.current ? '' : meta.slug)}
             >
               {meta.name || meta.slug}
-              {typeof meta.total === 'number' && (
-                <span className="text-[0.625rem] tabular-nums text-(--ui-text-quaternary)">{meta.total}</span>
-              )}
+              <BoardTotals board={meta} />
               {meta.slug === currentSlug && <Codicon className="ml-auto" name="check" size="0.8rem" />}
             </DropdownMenuItem>
           ))}

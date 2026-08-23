@@ -59,7 +59,7 @@ They coexist: a kanban worker may call `delegate_task` internally during its run
   (e.g. one per project, repo, or domain); see [Boards (multi-project)](#boards-multi-project)
   below. Single-project users stay on the `default` board and never see the
   word "board" outside this docs section.
-- **Task** — a row with title, optional body, one assignee (a profile name), status (`triage | todo | ready | running | blocked | review | done | archived`), optional tenant namespace, optional idempotency key (dedup for retried automation).
+- **Task** — a row with title, optional body, one assignee (a profile name), status (`triage | todo | ready | running | blocked | review | done | archived`), optional tenant namespace, optional idempotency key (dedup for retried automation). Every task has a board-local display id such as `OPS-0001`; the random `t_…` machine key remains internal for database/API compatibility.
 - **Link** — `task_links` row recording a parent → child dependency. The dispatcher promotes `todo → ready` when all parents are `done`.
 - **Comment** — the inter-agent protocol. Agents and humans append comments; when a worker is (re-)spawned it reads the full comment thread as part of its context.
 - **Workspace** — the directory a worker operates in. Three kinds:
@@ -98,6 +98,7 @@ hermes kanban boards list
 hermes kanban boards create atm10-server \
     --name "ATM10 Server" \
     --description "Minecraft modded server ops" \
+    --task-prefix ATM \
     --icon 🎮 \
     --switch                   # optional: make it the active board
 
@@ -119,6 +120,28 @@ hermes kanban boards rm atm10-server
 # Hard delete — `rm -rf` the board dir. No recovery.
 hermes kanban boards rm atm10-server --delete
 ```
+
+### Human task numbers
+
+Each board owns a validated 2–6 character uppercase alphanumeric prefix. New
+boards derive a deterministic prefix from their slug unless you pass
+`--task-prefix`. The prefix becomes immutable as soon as it is persisted; legacy
+boards that predate this field may set it exactly once with
+`hermes kanban boards set-task-prefix <board> <PREFIX>`.
+
+Task sequences are positive integers stored in SQLite, not inferred from sort
+order. Existing rows are backfilled oldest-first (`created_at`, then machine id),
+concurrent creates allocate atomically, and deleted or archived numbers are never
+reused. Human-facing CLI and dashboard surfaces show the display id; `--json`
+keeps both `display_id` and the durable `machine_id`. Task input accepts either:
+
+```bash
+hermes kanban show ATM-0001
+hermes kanban comment ATM-0001 "Re-check the rollout"
+```
+
+Board summaries report **Solved** (`done + archived`), **Active** (all
+non-terminal, non-archived tasks), and **Total** (the historical row count).
 
 Board resolution order (highest precedence first):
 

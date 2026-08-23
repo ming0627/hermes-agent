@@ -325,6 +325,24 @@ describe('ambiguous alias', () => {
 })
 
 describe('notification content', () => {
+  it('uses the display id and never exposes the machine id', async () => {
+    const m = await loadModule()
+    m.bindCompletionNotify(makeRest(() => 100) as never)
+
+    const event = {
+      id: 101,
+      kind: 'completed',
+      task_id: 't_deadbeef',
+      display_id: 'BF-0001',
+      payload: { summary: 'Done' }
+    } as CompletionEvent
+
+    await m.onKanbanEventsFrame('smoke', [event])
+
+    expect(lastNotify().detail).toBe('BF-0001')
+    expect(JSON.stringify(lastNotify())).not.toContain('t_deadbeef')
+  })
+
   it('zero artifacts: task identity only', async () => {
     const m = await loadModule()
     m.bindCompletionNotify(makeRest(() => 100) as never)

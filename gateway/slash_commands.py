@@ -508,14 +508,17 @@ class GatewaySlashCommandsMixin:
         except Exception as exc:  # pragma: no cover - defensive
             return t("gateway.kanban.error_prefix", error=exc)
 
-        # Auto-subscribe on create. Parse the task id from the CLI's standard
-        # success line ("Created t_abcd  (ready, assignee=...)"). If the user
-        # passed --json we don't subscribe; they're clearly scripting and
-        # can call /kanban notify-subscribe explicitly.
+        # Auto-subscribe on create. Ordinary CLI text now canonicalizes to the
+        # board-local display id; retain the legacy machine-id arm for an older
+        # runtime during a rolling update, then resolve either form through the
+        # selected board before writing the machine-keyed subscription.
         if is_create and output:
-            m = re.search(r"Created\s+(t_[0-9a-f]+)\b", output)
+            m = re.search(
+                r"Created\s+([A-Z0-9]{2,6}-[0-9]{4,}|t_[0-9a-f]+)\b",
+                output,
+            )
             if m:
-                task_id = m.group(1)
+                task_ref = m.group(1)
                 try:
                     source = event.source
                     platform = getattr(source, "platform", None)
@@ -543,8 +546,13 @@ class GatewaySlashCommandsMixin:
                             from hermes_cli import kanban_db as _kb
                             conn = _kb.connect(board=requested_board)
                             try:
+                                task = _kb.get_task(conn, task_ref)
+                                if task is None:
+                                    raise ValueError(
+                                        f"created task {task_ref!r} could not be resolved"
+                                    )
                                 _kb.add_notify_sub(
-                                    conn, task_id=task_id,
+                                    conn, task_id=task.machine_id,
                                     platform=platform_str, chat_id=chat_id,
                                     chat_type=chat_type,
                                     thread_id=thread_id or None,
@@ -556,13 +564,14 @@ class GatewaySlashCommandsMixin:
                                     delivery_mode="notify+wake",
                                     delivery_metadata=delivery_metadata,
                                 )
+                                return task.display_id
                             finally:
                                 conn.close()
-                        await asyncio.to_thread(_sub)
+                        display_id = await asyncio.to_thread(_sub)
                         output = (
                             output.rstrip()
                             + "\n"
-                            + t("gateway.kanban.subscribed_suffix", task_id=task_id)
+                            + t("gateway.kanban.subscribed_suffix", task_id=display_id)
                         )
                 except Exception as exc:
                     logger.warning("kanban create auto-subscribe failed: %s", exc)

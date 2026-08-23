@@ -53,12 +53,18 @@ def _fmt_task_line(t: kb.Task) -> str:
     icon = _STATUS_ICONS.get(t.status, "?")
     assignee = t.assignee or "(unassigned)"
     tenant = f" [{t.tenant}]" if t.tenant else ""
-    return f"{icon} {t.id}  {t.status:8s}  {assignee:20s}{tenant}  {t.title}"
+    return (
+        f"{icon} {t.display_id:10s}  {t.status:8s}  "
+        f"{assignee:20s}{tenant}  {t.title}"
+    )
 
 
 def _task_to_dict(t: kb.Task) -> dict[str, Any]:
     return {
         "id": t.id,
+        "machine_id": t.machine_id,
+        "task_sequence": t.task_sequence,
+        "display_id": t.display_id,
         "title": t.title,
         "body": t.body,
         "assignee": t.assignee,
@@ -82,6 +88,81 @@ def _task_to_dict(t: kb.Task) -> dict[str, Any]:
         "workflow_template_id": t.workflow_template_id,
         "current_step_key": t.current_step_key,
     }
+
+
+class _CliTaskRef(str):
+    """Machine id for DB calls, canonical display id for ordinary CLI text.
+
+    ``sqlite3`` and explicit ``str()`` calls see the underlying machine value;
+    f-strings use the overridden formatter. This keeps deep helpers that
+    normalize ids with ``str(task_id)`` machine-safe while ordinary CLI
+    readback canonicalizes to the display id. Machine JSON remains explicit
+    via :func:`_task_to_dict`.
+    """
+
+    display_id: str
+
+    def __new__(cls, machine_id: str, display_id: str):
+        value = super().__new__(cls, machine_id)
+        value.display_id = display_id
+        return value
+
+    def __str__(self) -> str:
+        return str.__str__(self)
+
+    def __format__(self, format_spec: str) -> str:
+        return format(self.display_id, format_spec)
+
+
+_CLI_SINGLE_TASK_REF_FIELDS = ("task_id", "task", "parent_id", "child_id")
+_CLI_MULTI_TASK_REF_FIELDS = ("task_ids", "ids", "purge_ids", "parent")
+
+
+def _canonicalize_cli_task_refs(
+    conn,
+    args: argparse.Namespace,
+) -> None:
+    """Resolve every task-id argument to a machine-keyed display wrapper."""
+
+    def resolve(value):
+        if not isinstance(value, str) or not value:
+            return value
+        task = kb.get_task(conn, value)
+        return _CliTaskRef(task.machine_id, task.display_id) if task else value
+
+    for field in _CLI_SINGLE_TASK_REF_FIELDS:
+        if hasattr(args, field):
+            setattr(args, field, resolve(getattr(args, field)))
+    for field in _CLI_MULTI_TASK_REF_FIELDS:
+        values = getattr(args, field, None)
+        if isinstance(values, list):
+            setattr(args, field, [resolve(value) for value in values])
+
+
+def _humanize_task_refs(value: Any, display_by_machine: dict[str, str]) -> Any:
+    """Replace exact machine-id values in presentation payloads recursively."""
+    if isinstance(value, str):
+        return display_by_machine.get(value, value)
+    if isinstance(value, list):
+        return [_humanize_task_refs(item, display_by_machine) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_humanize_task_refs(item, display_by_machine) for item in value)
+    if isinstance(value, dict):
+        return {
+            key: _humanize_task_refs(item, display_by_machine)
+            for key, item in value.items()
+        }
+    return value
+
+
+def _display_id_for_task_ref(task_ref: str) -> str:
+    """Best-effort canonical display id for ordinary command readback."""
+    try:
+        with kb.connect_closing() as conn:
+            task = kb.get_task(conn, task_ref)
+        return task.display_id if task is not None else str(task_ref)
+    except Exception:
+        return str(task_ref)
 
 
 def _run_state_kwargs(args: argparse.Namespace) -> Optional[dict[str, str]]:
@@ -286,6 +367,11 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
                           help="Optional emoji or single-character icon for the dashboard")
     b_create.add_argument("--color", default=None,
                           help="Optional hex color (e.g. '#8b5cf6') for the dashboard")
+    b_create.add_argument(
+        "--task-prefix",
+        default=None,
+        help="2-6 uppercase letters/digits used for task display ids",
+    )
     b_create.add_argument("--switch", action="store_true",
                           help="Switch to the new board after creating it")
     b_create.add_argument("--default-workdir", default=None,
@@ -325,6 +411,16 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     b_set_wd.add_argument("slug")
     b_set_wd.add_argument("path", nargs="?", default=None,
                           help="Absolute path to use as default workdir. Omit to clear.")
+
+    b_set_prefix = boards_sub.add_parser(
+        "set-task-prefix",
+        help="Set the immutable-number display prefix for a board",
+    )
+    b_set_prefix.add_argument("slug")
+    b_set_prefix.add_argument(
+        "prefix",
+        help="2-6 uppercase letters/digits (for example BF or OPS)",
+    )
 
     # --- create ---
     p_create = sub.add_parser("create", help="Create a new task")
@@ -1105,6 +1201,12 @@ def kanban_command(args: argparse.Namespace) -> int:
             print(f"kanban: could not initialize database: {exc}", file=sys.stderr)
             return 1
 
+        # Resolve both legacy machine ids and display aliases at the CLI
+        # boundary. The wrapped value stays machine-keyed for every existing
+        # DB call but formats as the canonical display id in ordinary text.
+        with kb.connect_closing() as conn:
+            _canonicalize_cli_task_refs(conn, args)
+
         handlers = {
             "init":     _cmd_init,
             "create":   _cmd_create,
@@ -1221,6 +1323,7 @@ _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
     "use",
     "rename",
     "set-default-workdir",
+    "set-task-prefix",
 })
 
 
@@ -1268,6 +1371,8 @@ def _dispatch_boards(args: argparse.Namespace) -> int:
         return _cmd_boards_rename(args)
     if sub == "set-default-workdir":
         return _cmd_boards_set_default_workdir(args)
+    if sub == "set-task-prefix":
+        return _cmd_boards_set_task_prefix(args)
     print(f"kanban boards: unknown action {sub!r}", file=sys.stderr)
     return 2
 
@@ -1295,7 +1400,7 @@ def _cmd_boards_list(args: argparse.Namespace) -> int:
     for b in boards:
         b["is_current"] = (b["slug"] == current)
         b["counts"] = _board_task_counts(b["slug"])
-        b["total"] = sum(b["counts"].values())
+        b.update(kb.summarize_task_counts(b["counts"]))
     if getattr(args, "json", False):
         print(json.dumps(boards, indent=2, ensure_ascii=False))
         return 0
@@ -1303,7 +1408,10 @@ def _cmd_boards_list(args: argparse.Namespace) -> int:
     if not boards:
         print("(no boards — create one with `hermes kanban boards create <slug>`)")
         return 0
-    print(f"{'':2s}  {'SLUG':24s}  {'NAME':28s}  COUNTS")
+    print(
+        f"{'':2s}  {'SLUG':24s}  {'NAME':28s}  "
+        f"{'SOLVED':>6s}  {'ACTIVE':>6s}  {'TOTAL':>5s}  COUNTS"
+    )
     for b in boards:
         marker = "●" if b["is_current"] else " "
         counts = b["counts"] or {}
@@ -1314,7 +1422,10 @@ def _cmd_boards_list(args: argparse.Namespace) -> int:
         name = b.get("name") or ""
         if b.get("archived"):
             name += " [archived]"
-        print(f"{marker:2s}  {b['slug']:24s}  {name:28s}  {counts_str}")
+        print(
+            f"{marker:2s}  {b['slug']:24s}  {name:28s}  "
+            f"{b['solved']:6d}  {b['active']:6d}  {b['total']:5d}  {counts_str}"
+        )
     print()
     print(f"Current board: {current}")
     if len(boards) > 1:
@@ -1332,17 +1443,23 @@ def _cmd_boards_create(args: argparse.Namespace) -> int:
         print("kanban boards create: slug is required", file=sys.stderr)
         return 2
     already = kb.board_exists(normed) and normed != kb.DEFAULT_BOARD
-    meta = kb.create_board(
-        normed,
-        name=args.name,
-        description=args.description,
-        icon=args.icon,
-        color=args.color,
-        default_workdir=args.default_workdir,
-    )
+    try:
+        meta = kb.create_board(
+            normed,
+            name=args.name,
+            description=args.description,
+            icon=args.icon,
+            color=args.color,
+            task_prefix=args.task_prefix,
+            default_workdir=args.default_workdir,
+        )
+    except ValueError as exc:
+        print(f"kanban boards create: {exc}", file=sys.stderr)
+        return 2
     verb = "already exists" if already else "created"
     print(f"Board {meta['slug']!r} {verb}.")
     print(f"  Display name: {meta.get('name', '')}")
+    print(f"  Task prefix:  {meta.get('task_prefix', '')}")
     print(f"  DB path:      {meta['db_path']}")
     if getattr(args, "switch", False):
         kb.set_current_board(meta["slug"])
@@ -1397,15 +1514,19 @@ def _cmd_boards_show(args: argparse.Namespace) -> int:
     current = kb.get_current_board()
     meta = kb.read_board_metadata(current)
     counts = _board_task_counts(current)
-    total = sum(counts.values())
+    summary = kb.summarize_task_counts(counts)
     print(f"Current board: {current}")
     print(f"  Display name: {meta.get('name', '')}")
+    print(f"  Task prefix:  {meta.get('task_prefix', '')}")
     if meta.get("description"):
         print(f"  Description:  {meta['description']}")
     print(f"  DB path:      {meta['db_path']}")
-    print(f"  Tasks:        {total} total"
+    print(
+        f"  Tasks:        {summary['solved']} solved, "
+        f"{summary['active']} active, {summary['total']} total"
           + (f" ({', '.join(f'{k}={v}' for k, v in sorted(counts.items()))})"
-             if counts else ""))
+             if counts else "")
+    )
     return 0
 
 
@@ -1440,6 +1561,27 @@ def _cmd_boards_set_default_workdir(args: argparse.Namespace) -> int:
         print(f"Board {normed!r} default workdir set to {new_val!r}.")
     else:
         print(f"Board {normed!r} default workdir cleared.")
+    return 0
+
+
+def _cmd_boards_set_task_prefix(args: argparse.Namespace) -> int:
+    try:
+        normed = kb._normalize_board_slug(args.slug)
+    except ValueError as exc:
+        print(f"kanban boards set-task-prefix: {exc}", file=sys.stderr)
+        return 2
+    if not normed or not kb.board_exists(normed):
+        print(
+            f"kanban boards set-task-prefix: board {args.slug!r} does not exist",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        meta = kb.write_board_metadata(normed, task_prefix=args.prefix)
+    except ValueError as exc:
+        print(f"kanban boards set-task-prefix: {exc}", file=sys.stderr)
+        return 2
+    print(f"Board {normed!r} task prefix set to {meta['task_prefix']!r}.")
     return 0
 
 
@@ -1591,7 +1733,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         print(json.dumps(_task_to_dict(task), indent=2, ensure_ascii=False))
     else:
-        print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'})")
+        print(
+            f"Created {task.display_id}  "
+            f"({task.status}, assignee={task.assignee or '-'})"
+        )
 
         # Warn when the task would sit in `ready` because no dispatcher is
         # present. Only warn on ready+assigned tasks — triage/todo are
@@ -1631,10 +1776,12 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         print(json.dumps(created.as_dict(), indent=2, ensure_ascii=False))
     else:
-        print(f"Swarm root: {created.root_id}")
-        print("Workers: " + ", ".join(created.worker_ids))
-        print(f"Verifier: {created.verifier_id}")
-        print(f"Synthesizer: {created.synthesizer_id}")
+        print(f"Swarm root: {_display_id_for_task_ref(created.root_id)}")
+        print("Workers: " + ", ".join(
+            _display_id_for_task_ref(task_id) for task_id in created.worker_ids
+        ))
+        print(f"Verifier: {_display_id_for_task_ref(created.verifier_id)}")
+        print(f"Synthesizer: {_display_id_for_task_ref(created.synthesizer_id)}")
     return 0
 
 
@@ -1692,22 +1839,42 @@ def _cmd_show(args: argparse.Namespace) -> int:
         )
         return 2
     graph = None
+    parent_display_ids: list[str] = []
+    child_display_ids: list[str] = []
+    display_by_machine: dict[str, str] = {}
     with kb.connect_closing() as conn:
         task = kb.get_task(conn, args.task_id)
         if not task:
             print(f"no such task: {args.task_id}", file=sys.stderr)
             return 1
-        comments = kb.list_comments(conn, args.task_id)
-        events = kb.list_events(conn, args.task_id)
-        parents = kb.parent_ids(conn, args.task_id)
-        children = kb.child_ids(conn, args.task_id)
-        runs = kb.list_runs(conn, args.task_id, **rsk)
+        # Display aliases are accepted only at ingress. Related tables remain
+        # keyed by the durable random id, so canonicalise immediately.
+        task_id = task.id
+        comments = kb.list_comments(conn, task_id)
+        events = kb.list_events(conn, task_id)
+        parents = kb.parent_ids(conn, task_id)
+        children = kb.child_ids(conn, task_id)
+        runs = kb.list_runs(conn, task_id, **rsk)
         # Workers hand off via ``task_runs.summary``; ``tasks.result`` is left NULL unless the caller explicitly passed
         # ``result=``. Surfacing the latest summary here keeps ``show`` from
         # looking like a no-op when the worker actually did real work.
-        latest_summary = kb.latest_summary(conn, args.task_id)
+        latest_summary = kb.latest_summary(conn, task_id)
         if not getattr(args, "json", False):
             graph = kb.task_graph_context(conn, task.id)
+            display_by_machine = {
+                item.machine_id: item.display_id
+                for item in kb.list_tasks(conn, include_archived=True)
+            }
+            parent_display_ids = [
+                linked.display_id
+                for linked_id in parents
+                if (linked := kb.get_task(conn, linked_id)) is not None
+            ]
+            child_display_ids = [
+                linked.display_id
+                for linked_id in children
+                if (linked := kb.get_task(conn, linked_id)) is not None
+            ]
 
     if getattr(args, "json", False):
         payload = {
@@ -1748,7 +1915,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
 
-    print(f"Task {task.id}: {task.title}")
+    print(f"Task {task.display_id}: {task.title}")
     print(f"  status:    {task.status}")
     print(f"  assignee:  {task.assignee or '-'}")
     if task.tenant:
@@ -1794,10 +1961,11 @@ def _cmd_show(args: argparse.Namespace) -> int:
             if d.data:
                 bits = []
                 for k, v in d.data.items():
-                    if isinstance(v, list):
-                        bits.append(f"{k}={','.join(str(x) for x in v)}")
+                    human_value = _humanize_task_refs(v, display_by_machine)
+                    if isinstance(human_value, list):
+                        bits.append(f"{k}={','.join(str(x) for x in human_value)}")
                     else:
-                        bits.append(f"{k}={v}")
+                        bits.append(f"{k}={human_value}")
                 if bits:
                     print(f"       data: {' | '.join(bits)}")
             # Only show suggested actions in show output to keep it tight;
@@ -1809,10 +1977,10 @@ def _cmd_show(args: argparse.Namespace) -> int:
         print(f"  started:   {_fmt_ts(task.started_at)}")
     if task.completed_at:
         print(f"  completed: {_fmt_ts(task.completed_at)}")
-    if parents:
-        print(f"  parents:   {', '.join(parents)}")
-    if children:
-        print(f"  children:  {', '.join(children)}")
+    if parent_display_ids:
+        print(f"  parents:   {', '.join(parent_display_ids)}")
+    if child_display_ids:
+        print(f"  children:  {', '.join(child_display_ids)}")
     if task.body:
         print()
         print("Body:")
@@ -1837,7 +2005,8 @@ def _cmd_show(args: argparse.Namespace) -> int:
         print()
         print(f"Events ({len(events)}):")
         for e in events[-20:]:
-            pl = f" {e.payload}" if e.payload else ""
+            human_payload = _humanize_task_refs(e.payload, display_by_machine)
+            pl = f" {human_payload}" if human_payload else ""
             run_tag = f" [run {e.run_id}]" if e.run_id else ""
             print(f"  [{_fmt_ts(e.created_at)}]{run_tag} {e.kind}{pl}")
     if runs:
@@ -2011,9 +2180,12 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
                 f"SELECT id, title, status, assignee FROM tasks WHERE id IN ({placeholders})",
                 tuple(diags_by_task.keys()),
             ):
+                task = kb.get_task(conn, r["id"])
                 meta[r["id"]] = {
                     "title": r["title"], "status": r["status"],
                     "assignee": r["assignee"],
+                    "machine_id": r["id"],
+                    "display_id": task.display_id if task else r["id"],
                 }
 
     if getattr(args, "json", False):
@@ -2045,17 +2217,24 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
         title = m.get("title") or "(untitled)"
         status = m.get("status") or "?"
         assignee = m.get("assignee") or "(unassigned)"
-        print(f"  {tid}  {status:8s}  @{assignee:18s}  {title}")
+        print(f"  {m.get('display_id') or tid}  {status:8s}  @{assignee:18s}  {title}")
         for d in dl:
             print(f"    {sev_marker.get(d.severity, '?')} [{d.severity}] {d.kind}: {d.title}")
             if d.data:
                 # Compact key:value pairs on one line.
                 bits = []
                 for k, v in d.data.items():
-                    if isinstance(v, list):
-                        bits.append(f"{k}={','.join(str(x) for x in v)}")
+                    human_value = _humanize_task_refs(
+                        v,
+                        {
+                            key: str(value.get("display_id") or key)
+                            for key, value in meta.items()
+                        },
+                    )
+                    if isinstance(human_value, list):
+                        bits.append(f"{k}={','.join(str(x) for x in human_value)}")
                     else:
-                        bits.append(f"{k}={v}")
+                        bits.append(f"{k}={human_value}")
                 if bits:
                     print(f"       data: {' | '.join(bits)}")
             # Suggested actions first.
@@ -2195,7 +2374,10 @@ def _cmd_attach_rm(args: argparse.Namespace) -> int:
     if removed is None:
         print(f"no such attachment: {args.attachment_id}", file=sys.stderr)
         return 1
-    print(f"Deleted attachment {args.attachment_id} ({removed.filename}) from {removed.task_id}")
+    print(
+        f"Deleted attachment {args.attachment_id} ({removed.filename}) from "
+        f"{_display_id_for_task_ref(removed.task_id)}"
+    )
     return 0
 
 
@@ -2562,11 +2744,12 @@ def _cmd_promote(args: argparse.Namespace) -> int:
     tag = " (dry)" if args.dry_run else ""
     label = "Would promote" if args.dry_run else "Promoted"
     for r in results:
+        display_id = _display_id_for_task_ref(str(r["task_id"]))
         if r["promoted"]:
             suffix = f": {reason}" if reason else ""
-            print(f"{label} {r['task_id']} -> ready{tag}{suffix}")
+            print(f"{label} {display_id} -> ready{tag}{suffix}")
         else:
-            print(f"cannot promote {r['task_id']}: {r['error']}", file=sys.stderr)
+            print(f"cannot promote {display_id}: {r['error']}", file=sys.stderr)
     return 0 if not failed else 1
 
 
@@ -2692,37 +2875,41 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     print(f"Reclaimed:    {res.reclaimed}")
     print(f"Crashed:      {len(res.crashed)}")
     if res.crashed:
-        print(f"  {', '.join(res.crashed)}")
+        print("  " + ", ".join(_display_id_for_task_ref(tid) for tid in res.crashed))
     print(f"Timed out:    {len(res.timed_out)}")
     if res.timed_out:
-        print(f"  {', '.join(res.timed_out)}")
+        print("  " + ", ".join(_display_id_for_task_ref(tid) for tid in res.timed_out))
     print(f"Stale:        {len(res.stale)}")
     if res.stale:
-        print(f"  {', '.join(res.stale)}")
+        print("  " + ", ".join(_display_id_for_task_ref(tid) for tid in res.stale))
     print(f"Auto-blocked: {len(res.auto_blocked)}")
     if res.auto_blocked:
-        print(f"  {', '.join(res.auto_blocked)}")
+        print("  " + ", ".join(_display_id_for_task_ref(tid) for tid in res.auto_blocked))
     print(f"Promoted:     {res.promoted}")
     print(f"Spawned:      {len(res.spawned)}")
     for tid, who, ws in res.spawned:
         tag = " (dry)" if args.dry_run else ""
-        print(f"  - {tid}  ->  {who}  @ {ws or '-'}{tag}")
+        print(f"  - {_display_id_for_task_ref(tid)}  ->  {who}  @ {ws or '-'}{tag}")
     if res.auto_assigned_default:
         print(
             f"Auto-assigned to kanban.default_assignee={default_assignee!r}: "
-            f"{', '.join(res.auto_assigned_default)}"
+            f"{', '.join(_display_id_for_task_ref(tid) for tid in res.auto_assigned_default)}"
         )
     if res.skipped_unassigned:
-        print(f"Skipped (unassigned): {', '.join(res.skipped_unassigned)}")
+        print(
+            "Skipped (unassigned): "
+            + ", ".join(_display_id_for_task_ref(tid) for tid in res.skipped_unassigned)
+        )
     if res.skipped_per_profile_capped:
         for tid, who, current in res.skipped_per_profile_capped:
             print(
-                f"Deferred ({who} at per-profile cap, {current} running): {tid}"
+                f"Deferred ({who} at per-profile cap, {current} running): "
+                f"{_display_id_for_task_ref(tid)}"
             )
     if res.skipped_nonspawnable:
         print(
             f"Skipped (non-spawnable assignee — terminal lane, OK): "
-            f"{', '.join(res.skipped_nonspawnable)}"
+            f"{', '.join(_display_id_for_task_ref(tid) for tid in res.skipped_nonspawnable)}"
         )
     return 0
 
@@ -3102,6 +3289,7 @@ def _cmd_specify(args: argparse.Namespace) -> int:
     fail_count = 0
     for tid in ids:
         outcome = spec.specify_task(tid, author=author)
+        display_id = _display_id_for_task_ref(outcome.task_id)
         if outcome.ok:
             ok_count += 1
         else:
@@ -3119,10 +3307,10 @@ def _cmd_specify(args: argparse.Namespace) -> int:
                 if outcome.new_title
                 else ""
             )
-            print(f"Specified {outcome.task_id} → todo{title_suffix}")
+            print(f"Specified {display_id} → todo{title_suffix}")
         else:
             print(
-                f"kanban: specify {outcome.task_id}: {outcome.reason}",
+                f"kanban: specify {display_id}: {outcome.reason}",
                 file=sys.stderr,
             )
     if not all_flag:
@@ -3175,6 +3363,7 @@ def _cmd_decompose(args: argparse.Namespace) -> int:
     ok_count = 0
     for tid in ids:
         outcome = decomp.decompose_task(tid, author=author)
+        display_id = _display_id_for_task_ref(outcome.task_id)
         if outcome.ok:
             ok_count += 1
         if want_json:
@@ -3188,9 +3377,12 @@ def _cmd_decompose(args: argparse.Namespace) -> int:
             }))
         elif outcome.ok:
             if outcome.fanout and outcome.child_ids:
-                child_summary = ", ".join(outcome.child_ids)
+                child_summary = ", ".join(
+                    _display_id_for_task_ref(child_id)
+                    for child_id in outcome.child_ids
+                )
                 print(
-                    f"Decomposed {outcome.task_id} → {len(outcome.child_ids)} "
+                    f"Decomposed {display_id} → {len(outcome.child_ids)} "
                     f"children ({child_summary}); root promoted to todo"
                 )
             else:
@@ -3200,12 +3392,12 @@ def _cmd_decompose(args: argparse.Namespace) -> int:
                     else ""
                 )
                 print(
-                    f"Specified {outcome.task_id} → todo "
+                    f"Specified {display_id} → todo "
                     f"(no fanout){title_suffix}"
                 )
         else:
             print(
-                f"kanban: decompose {outcome.task_id}: {outcome.reason}",
+                f"kanban: decompose {display_id}: {outcome.reason}",
                 file=sys.stderr,
             )
     if not all_flag:

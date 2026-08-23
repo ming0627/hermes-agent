@@ -36,6 +36,7 @@ type Rest = <T>(path: string, opts?: PluginRestOptions) => Promise<T>
 export interface CompletionEvent {
   id?: unknown
   task_id?: string
+  display_id?: string
   kind?: string
   payload?: Record<string, unknown> | null
 }
@@ -136,7 +137,7 @@ function bodyFor(kind: string, ev: CompletionEvent): string {
 }
 
 function notifyOne(kind: string, spec: { titleKey: string; toast: ToastKind }, ev: CompletionEvent): void {
-  const taskId = (ev.task_id ?? '').trim()
+  const taskId = trimmed(ev.display_id) || trimmed(ev.task_id)
   const body = bodyFor(kind, ev)
 
   const artifacts =

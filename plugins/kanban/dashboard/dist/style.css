@@ -261,9 +261,10 @@
 
 .hermes-kanban-card-id {
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 0.65rem;
-  color: var(--color-muted-foreground);
-  letter-spacing: 0.03em;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--color-foreground);
+  letter-spacing: 0.045em;
 }
 
 .hermes-kanban-card-title {
@@ -362,6 +363,13 @@
   padding-top: max(0.6rem, env(safe-area-inset-top));
   border-bottom: 1px solid var(--color-border);
   font-family: var(--font-mono, ui-monospace, monospace);
+}
+
+.hermes-kanban-drawer-display-id {
+  color: var(--color-foreground);
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
 }
 
 /* On mobile the dashboard shell renders a fixed top bar (min-h-14, hidden at
@@ -1014,6 +1022,21 @@
   align-items: flex-end;
   gap: 0.75rem;
   flex-wrap: wrap;
+}
+.hermes-kanban-board-counts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  color: var(--color-muted-foreground);
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+}
+.hermes-kanban-board-counts > span {
+  border: 1px solid var(--color-border, rgba(120, 120, 140, 0.25));
+  border-radius: 9999px;
+  padding: 0.08rem 0.4rem;
+  background: var(--color-card-subtle, rgba(255, 255, 255, 0.03));
 }
 .hermes-kanban-boardswitcher-compact {
   display: flex;

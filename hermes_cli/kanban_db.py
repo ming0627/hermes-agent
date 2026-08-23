@@ -101,6 +101,19 @@ _log = logging.getLogger(__name__)
 
 VALID_STATUSES = {"triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done", "archived"}
 VALID_INITIAL_STATUSES = {"running", "blocked"}
+TERMINAL_STATUSES = {"done", "archived"}
+
+
+def summarize_task_counts(counts: Mapping[str, int]) -> dict[str, int]:
+    """Return board-level Solved, Active, and historical Total metrics."""
+    normalized = {str(status): int(count) for status, count in counts.items()}
+    solved = sum(normalized.get(status, 0) for status in TERMINAL_STATUSES)
+    active = sum(
+        count
+        for status, count in normalized.items()
+        if status not in TERMINAL_STATUSES
+    )
+    return {"solved": solved, "active": active, "total": solved + active}
 
 # Typed block reasons. Distinguishes the two fundamentally different things a
 # worker (or human) means by "blocked", so each can be routed differently
@@ -829,6 +842,50 @@ def _default_board_display_name(slug: str) -> str:
     return " ".join(part.capitalize() for part in slug.replace("_", "-").split("-") if part) or slug
 
 
+_TASK_PREFIX_RE = re.compile(r"^[A-Z0-9]{2,6}$")
+
+
+def _normalize_task_prefix(value: Any) -> str:
+    """Validate and return a board's durable display-id prefix."""
+    prefix = str(value).strip()
+    if not _TASK_PREFIX_RE.fullmatch(prefix):
+        raise ValueError(
+            "task_prefix must be 2-6 uppercase ASCII letters or digits"
+        )
+    return prefix
+
+
+def _default_task_prefix(slug: str) -> str:
+    """Derive a deterministic valid prefix for a board slug."""
+    compact = re.sub(r"[^A-Z0-9]", "", slug.upper())
+    if len(compact) < 2:
+        compact = (compact + "KB")[:2]
+    return compact[:6]
+
+
+def format_task_display_id(task_prefix: str, task_sequence: int) -> str:
+    """Return the canonical board-local alias (for example ``BF-0001``)."""
+    prefix = _normalize_task_prefix(task_prefix)
+    sequence = int(task_sequence)
+    if sequence < 1:
+        raise ValueError("task_sequence must be a positive integer")
+    return f"{prefix}-{sequence:04d}"
+
+
+_TASK_DISPLAY_ID_RE = re.compile(r"^([A-Z0-9]{2,6})-([0-9]{4,})$")
+
+
+def _parse_task_display_id(value: str, task_prefix: str) -> Optional[int]:
+    """Return a sequence only for this board's canonical display alias."""
+    match = _TASK_DISPLAY_ID_RE.fullmatch(str(value))
+    if not match or match.group(1) != task_prefix:
+        return None
+    sequence = int(match.group(2))
+    if sequence < 1 or format_task_display_id(task_prefix, sequence) != value:
+        return None
+    return sequence
+
+
 def read_board_metadata(board: Optional[str] = None) -> dict:
     """Return ``board.json`` contents (or synthesized defaults).
 
@@ -841,6 +898,7 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
     meta: dict[str, Any] = {
         "slug": slug,
         "name": _default_board_display_name(slug),
+        "task_prefix": _default_task_prefix(slug),
         "description": "",
         "icon": "",
         "color": "",
@@ -861,6 +919,15 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
                 # Never let the metadata file claim a different slug than
                 # its directory — trust the filesystem.
                 raw["slug"] = slug
+                if "task_prefix" in raw:
+                    try:
+                        raw["task_prefix"] = _normalize_task_prefix(
+                            raw["task_prefix"]
+                        )
+                    except ValueError:
+                        # Presentation metadata must not make a board
+                        # unreadable or mint malformed aliases.
+                        raw.pop("task_prefix", None)
                 meta.update(raw)
     except (OSError, json.JSONDecodeError):
         pass
@@ -875,6 +942,7 @@ def write_board_metadata(
     description: Optional[str] = None,
     icon: Optional[str] = None,
     color: Optional[str] = None,
+    task_prefix: Optional[str] = None,
     archived: Optional[bool] = None,
     default_workdir: Optional[str] = None,
     project_id: Optional[str] = None,
@@ -890,6 +958,22 @@ def write_board_metadata(
     """
     _assert_not_delegated_child_mutation()
     slug = _normalize_board_slug(board) or DEFAULT_BOARD
+    path = board_metadata_path(slug)
+    explicit_prefix: Optional[str] = None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        if isinstance(raw, dict) and "task_prefix" in raw:
+            explicit_prefix = _normalize_task_prefix(raw["task_prefix"])
+    except (OSError, json.JSONDecodeError, ValueError):
+        explicit_prefix = None
+    requested_prefix: Optional[str] = None
+    if task_prefix is not None:
+        requested_prefix = _normalize_task_prefix(task_prefix)
+        if explicit_prefix is not None and explicit_prefix != requested_prefix:
+            raise ValueError(
+                "task_prefix is immutable once set; create a new board to use "
+                "a different prefix"
+            )
     meta = read_board_metadata(slug)
     # Preserve existing DB-derived fields — they get re-computed each
     # read but shouldn't be written into board.json.
@@ -902,6 +986,12 @@ def write_board_metadata(
         meta["icon"] = str(icon)
     if color is not None:
         meta["color"] = str(color)
+    if requested_prefix is not None:
+        meta["task_prefix"] = requested_prefix
+    elif explicit_prefix is None:
+        # An unrelated edit must not consume a legacy board's one-time prefix
+        # provisioning with the synthesized fallback.
+        meta.pop("task_prefix", None)
     if archived is not None:
         meta["archived"] = bool(archived)
     if default_workdir is not None:
@@ -910,7 +1000,6 @@ def write_board_metadata(
         meta["project_id"] = str(project_id) if project_id else None
     if not meta.get("created_at"):
         meta["created_at"] = int(time.time())
-    path = board_metadata_path(slug)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
@@ -927,6 +1016,7 @@ def create_board(
     description: Optional[str] = None,
     icon: Optional[str] = None,
     color: Optional[str] = None,
+    task_prefix: Optional[str] = None,
     default_workdir: Optional[str] = None,
     project_id: Optional[str] = None,
 ) -> dict:
@@ -945,6 +1035,7 @@ def create_board(
         description=description,
         icon=icon,
         color=color,
+        task_prefix=task_prefix or _default_task_prefix(normed),
         default_workdir=default_workdir,
         project_id=project_id,
     )
@@ -1049,6 +1140,30 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
 # Data classes
 # ---------------------------------------------------------------------------
 
+
+def _task_prefix_for_connection(
+    conn: sqlite3.Connection,
+    *,
+    board: Optional[str] = None,
+) -> str:
+    """Resolve presentation metadata for the DB attached as ``main``."""
+    if board is not None:
+        return str(read_board_metadata(board)["task_prefix"])
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+        main_row = next(row for row in rows if row[1] == "main")
+        db_path = Path(main_row[2]).resolve()
+        if db_path == (kanban_home() / "kanban.db").resolve():
+            return str(read_board_metadata(DEFAULT_BOARD)["task_prefix"])
+        root = boards_root().resolve()
+        if db_path.name == "kanban.db" and db_path.parent.parent == root:
+            slug = _normalize_board_slug(db_path.parent.name)
+            if slug:
+                return str(read_board_metadata(slug)["task_prefix"])
+    except (OSError, StopIteration, ValueError):
+        pass
+    return "KB"
+
 @dataclass
 class Task:
     """In-memory view of a row from the ``tasks`` table."""
@@ -1068,6 +1183,8 @@ class Task:
     claim_lock: Optional[str]
     claim_expires: Optional[int]
     tenant: Optional[str]
+    task_sequence: int = 0
+    task_prefix: str = "KB"
     branch_name: Optional[str] = None
     project_id: Optional[str] = None
     result: Optional[str] = None
@@ -1142,8 +1259,16 @@ class Task:
     # ``BLOCK_RECURRENCE_LIMIT``. Reset only on successful completion.
     block_recurrences: int = 0
 
+    @property
+    def machine_id(self) -> str:
+        return self.id
+
+    @property
+    def display_id(self) -> str:
+        return format_task_display_id(self.task_prefix, self.task_sequence)
+
     @classmethod
-    def from_row(cls, row: sqlite3.Row) -> "Task":
+    def from_row(cls, row: sqlite3.Row, *, task_prefix: str = "KB") -> "Task":
         keys = set(row.keys())
         # Parse skills JSON blob if present
         skills_value: Optional[list] = None
@@ -1172,6 +1297,12 @@ class Task:
             claim_lock=row["claim_lock"],
             claim_expires=row["claim_expires"],
             tenant=row["tenant"] if "tenant" in keys else None,
+            task_sequence=(
+                int(row["task_sequence"])
+                if "task_sequence" in keys and row["task_sequence"] is not None
+                else 0
+            ),
+            task_prefix=task_prefix,
             result=row["result"] if "result" in keys else None,
             idempotency_key=row["idempotency_key"] if "idempotency_key" in keys else None,
             consecutive_failures=(
@@ -1332,6 +1463,7 @@ class Event:
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS tasks (
     id                   TEXT PRIMARY KEY,
+    task_sequence        INTEGER,
     title                TEXT NOT NULL,
     body                 TEXT,
     assignee             TEXT,
@@ -1424,6 +1556,16 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- the amnesia that let the loop run unbounded).
     block_recurrences    INTEGER NOT NULL DEFAULT 0
 );
+
+-- Monotonic board-local allocator for human-readable task numbers. Keeping
+-- this watermark outside ``tasks`` means hard-deleting the highest-numbered
+-- task can never make that number available again.
+CREATE TABLE IF NOT EXISTS kanban_board_state (
+    singleton            INTEGER PRIMARY KEY CHECK (singleton = 1),
+    last_task_sequence   INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO kanban_board_state (singleton, last_task_sequence)
+VALUES (1, 0);
 
 CREATE TABLE IF NOT EXISTS task_links (
     parent_id  TEXT NOT NULL,
@@ -2534,6 +2676,96 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     Called by ``init_db`` so opening an old DB is always safe.
     """
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
+    if "task_sequence" not in cols:
+        _add_column_if_missing(
+            conn, "tasks", "task_sequence", "task_sequence INTEGER"
+        )
+
+    # First-upgrade backfill is deterministic and transactional: oldest task
+    # first, with the durable random id as the tie-breaker. Re-running the
+    # migration never touches an assigned number. A partially pre-populated
+    # column keeps its existing values and allocates only above the current
+    # maximum rather than renumbering live references.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS kanban_board_state ("
+        "singleton INTEGER PRIMARY KEY CHECK (singleton = 1), "
+        "last_task_sequence INTEGER NOT NULL DEFAULT 0)"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO kanban_board_state "
+        "(singleton, last_task_sequence) VALUES (1, 0)"
+    )
+    # The setup statements above may open an implicit transaction for callers
+    # using sqlite3's default isolation mode. This migration has no post-commit
+    # side effects, so savepoint composition is correct and remains idempotent.
+    with write_txn(conn, allow_nested=True):
+        maximum_row = conn.execute(
+            "SELECT COALESCE(MAX(task_sequence), 0) AS maximum FROM tasks"
+        ).fetchone()
+        next_sequence = int(maximum_row["maximum"] or 0)
+        order_by = "created_at ASC, id ASC" if "created_at" in cols else "id ASC"
+        missing_rows = conn.execute(
+            "SELECT id FROM tasks WHERE task_sequence IS NULL "
+            f"ORDER BY {order_by}"
+        ).fetchall()
+        for task_row in missing_rows:
+            next_sequence += 1
+            conn.execute(
+                "UPDATE tasks SET task_sequence = ? WHERE id = ?",
+                (next_sequence, task_row["id"]),
+            )
+        conn.execute(
+            "UPDATE kanban_board_state "
+            "SET last_task_sequence = MAX(last_task_sequence, ?) "
+            "WHERE singleton = 1",
+            (next_sequence,),
+        )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_task_sequence "
+        "ON tasks(task_sequence)"
+    )
+    # Keep the invariant at the database boundary so an older plugin or an
+    # external writer that omits the additive column still receives a valid
+    # number. The AFTER INSERT update runs inside the inserting statement's
+    # transaction; SQLite's single-writer lock makes the watermark advance
+    # atomic across processes.
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS trg_tasks_task_sequence_assign "
+        "AFTER INSERT ON tasks WHEN NEW.task_sequence IS NULL BEGIN "
+        "INSERT OR IGNORE INTO kanban_board_state "
+        "(singleton, last_task_sequence) VALUES (1, 0); "
+        "UPDATE kanban_board_state SET last_task_sequence = "
+        "last_task_sequence + 1 WHERE singleton = 1; "
+        "UPDATE tasks SET task_sequence = (SELECT last_task_sequence "
+        "FROM kanban_board_state WHERE singleton = 1) WHERE id = NEW.id; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS trg_tasks_task_sequence_sync "
+        "AFTER INSERT ON tasks WHEN NEW.task_sequence IS NOT NULL BEGIN "
+        "UPDATE kanban_board_state SET last_task_sequence = "
+        "MAX(last_task_sequence, NEW.task_sequence) WHERE singleton = 1; "
+        "END"
+    )
+    conn.execute("DROP TRIGGER IF EXISTS trg_tasks_task_sequence_positive")
+    conn.execute(
+        "CREATE TRIGGER trg_tasks_task_sequence_positive "
+        "BEFORE INSERT ON tasks "
+        "WHEN NEW.task_sequence IS NOT NULL AND "
+        "(typeof(NEW.task_sequence) != 'integer' OR NEW.task_sequence < 1) BEGIN "
+        "SELECT RAISE(ABORT, 'task_sequence must be a positive integer'); "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS trg_tasks_task_sequence_immutable "
+        "BEFORE UPDATE OF task_sequence ON tasks "
+        "WHEN OLD.task_sequence IS NOT NULL "
+        "AND NEW.task_sequence IS NOT OLD.task_sequence BEGIN "
+        "SELECT RAISE(ABORT, 'task_sequence is immutable'); "
+        "END"
+    )
+
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
     if "tenant" not in cols:
         _add_column_if_missing(conn, "tasks", "tenant", "tenant TEXT")
     if "result" not in cols:
@@ -3132,6 +3364,29 @@ def _new_task_id() -> str:
     return "t_" + secrets.token_hex(4)
 
 
+def _allocate_task_sequence(conn: sqlite3.Connection) -> int:
+    """Advance and return this board's task sequence watermark.
+
+    Callers run inside :func:`write_txn`, whose ``BEGIN IMMEDIATE`` serializes
+    competing writers. The counter update and task insert therefore commit or
+    roll back together, while a hard delete can never lower the watermark.
+    """
+    conn.execute(
+        "INSERT OR IGNORE INTO kanban_board_state "
+        "(singleton, last_task_sequence) VALUES (1, 0)"
+    )
+    conn.execute(
+        "UPDATE kanban_board_state "
+        "SET last_task_sequence = last_task_sequence + 1 WHERE singleton = 1"
+    )
+    row = conn.execute(
+        "SELECT last_task_sequence FROM kanban_board_state WHERE singleton = 1"
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("kanban task sequence allocator is unavailable")
+    return int(row["last_task_sequence"])
+
+
 def _claimer_id() -> str:
     """Return a ``host:pid`` string that identifies this claimer."""
     import socket
@@ -3470,6 +3725,8 @@ def create_task(
                     if missing:
                         raise ValueError(f"unknown parent task(s): {', '.join(missing)}")
 
+                task_sequence = _allocate_task_sequence(conn)
+
                 # Project-linked worktree: a fresh worktree dir under the repo
                 # plus a deterministic branch (project slug + task id). Together
                 # these kill the random ``wt/<task-id>`` worker fallback and the
@@ -3491,17 +3748,18 @@ def create_task(
                 conn.execute(
                     """
                     INSERT INTO tasks (
-                        id, title, body, assignee, status, priority,
+                        id, task_sequence, title, body, assignee, status, priority,
                         created_by, created_at, workspace_kind, workspace_path,
                         branch_name, project_id, tenant, idempotency_key,
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
                         goal_mode, goal_max_turns, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
+                        task_sequence,
                         title.strip(),
                         body,
                         assignee,
@@ -3628,9 +3886,25 @@ def _inherit_notify_subs(
     )
 
 
-def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[Task]:
+def get_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    board: Optional[str] = None,
+) -> Optional[Task]:
     row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    return Task.from_row(row) if row else None
+    task_prefix = _task_prefix_for_connection(conn, board=board)
+    if row is None:
+        sequence = _parse_task_display_id(task_id, task_prefix)
+        if sequence is not None:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE task_sequence = ?", (sequence,)
+            ).fetchone()
+    return (
+        Task.from_row(row, task_prefix=task_prefix)
+        if row
+        else None
+    )
 
 
 # Canonical sort-order mappings for ``hermes kanban list --sort``.
@@ -3659,6 +3933,7 @@ def list_tasks(
     order_by: Optional[str] = None,
     workflow_template_id: Optional[str] = None,
     current_step_key: Optional[str] = None,
+    board: Optional[str] = None,
 ) -> list[Task]:
     query = "SELECT * FROM tasks WHERE 1=1"
     params: list[Any] = []
@@ -3696,7 +3971,8 @@ def list_tasks(
     if limit:
         query += f" LIMIT {int(limit)}"
     rows = conn.execute(query, params).fetchall()
-    return [Task.from_row(r) for r in rows]
+    task_prefix = _task_prefix_for_connection(conn, board=board)
+    return [Task.from_row(r, task_prefix=task_prefix) for r in rows]
 
 
 def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) -> bool:
@@ -7392,6 +7668,7 @@ def decompose_triage_task(
         # promotes parent-free children to 'ready'.
         for idx, child in enumerate(children):
             new_id = _new_task_id()
+            task_sequence = _allocate_task_sequence(conn)
             title = child["title"].strip()
             body = child.get("body")
             assignee = _canonical_assignee(child.get("assignee"))
@@ -7418,11 +7695,12 @@ def decompose_triage_task(
                 child_ws_path = None
             conn.execute(
                 "INSERT INTO tasks "
-                "(id, title, body, assignee, status, workspace_kind, "
+                "(id, task_sequence, title, body, assignee, status, workspace_kind, "
                 " workspace_path, tenant, created_at, created_by) "
-                "VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?)",
                 (
                     new_id,
+                    task_sequence,
                     title,
                     body if isinstance(body, str) else None,
                     assignee,
@@ -11043,8 +11321,9 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
         return s[:limit] + f"… [truncated, {len(s) - limit} chars omitted]"
 
     lines: list[str] = []
-    lines.append(f"# Kanban task {task.id}: {task.title}")
+    lines.append(f"# Kanban task {task.display_id}: {task.title}")
     lines.append("")
+    lines.append(f"Machine id: {task.machine_id}")
     lines.append(f"Assignee: {task.assignee or '(unassigned)'}")
     lines.append(f"Status:   {task.status}")
     if task.tenant:
@@ -11167,7 +11446,9 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
             elif pt.completed_at:
                 done_ts = pt.completed_at
             age = _relative_age(done_ts, _now)
-            lines.append(f"### {pid}" + (f" (completed {age})" if age else ""))
+            lines.append(
+                f"### {pt.display_id}" + (f" (completed {age})" if age else "")
+            )
 
             body_lines: list[str] = []
             if run is not None and run.summary and run.summary.strip():
@@ -11194,7 +11475,7 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     # section above isn't duplicated. Safe on assignee=None (skipped).
     if task.assignee:
         role_rows = conn.execute(
-            "SELECT t.id, t.title, r.summary, r.ended_at "
+            "SELECT t.id, t.task_sequence, t.title, r.summary, r.ended_at "
             "FROM task_runs r JOIN tasks t ON r.task_id = t.id "
             "WHERE r.profile = ? AND r.task_id != ? "
             "  AND r.outcome = 'completed' "
@@ -11211,7 +11492,12 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
                 ts_disp = f"{ts}, {age}" if age else ts
                 s = (row["summary"] or "").strip().splitlines()
                 first = s[0][:200] if s else "(no summary)"
-                lines.append(f"- {row['id']} — {row['title']} ({ts_disp}): {first}")
+                display_id = format_task_display_id(
+                    task.task_prefix, row["task_sequence"]
+                )
+                lines.append(
+                    f"- {display_id} — {row['title']} ({ts_disp}): {first}"
+                )
             lines.append("")
 
     # Comments: cap at the most-recent _CTX_MAX_COMMENTS so
