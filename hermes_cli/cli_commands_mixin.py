@@ -2287,6 +2287,7 @@ class CLICommandsMixin:
                         label = "⚕ Hermes"
                         _resp_color = "#CD7F32"
                         _resp_text = "#FFF8DC"
+                    label = self._response_label(label)  # type: ignore[attr-defined]
 
                     _chat_console = ChatConsole()
                     _chat_console.print(Panel(
